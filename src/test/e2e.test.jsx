@@ -79,12 +79,40 @@ describe('Tier 1: Feature Coverage', () => {
       expect(audioEngine.volume).toBeCloseTo(0.14);
     });
 
-    it('Test 1.4.1: Graphics quality controls stay removed and the renderer uses the fixed budget', () => {
+    it('Test 1.4.1: Graphics controls change the canvas and restore the full budget', () => {
       render(<App />);
       fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-      expect(screen.queryByRole('combobox', { name: 'Graphics' })).not.toBeInTheDocument();
-      expect(screen.getByTestId('r3f-canvas')).toHaveAttribute('data-shadows', 'true');
-      expect(screen.getByTestId('r3f-canvas')).toHaveAttribute('data-dpr', '[1,1.25]');
+      const quality = screen.getByRole('combobox', { name: 'Graphics' });
+      const canvas = screen.getByTestId('r3f-canvas');
+      for (const [value, shadows, dpr] of [
+        ['low', 'false', '0.75'], ['medium', 'true', '1'], ['high', 'true', '[1,1.25]'],
+      ]) {
+        fireEvent.change(quality, { target: { value } });
+        expect(canvas).toHaveAttribute('data-shadows', shadows);
+        expect(canvas).toHaveAttribute('data-dpr', dpr);
+      }
+    });
+
+    it.each(['countdown', 'playing'])('stops %s on graphics loss and waits for manual resume', gameState => {
+      render(<App />);
+      fireEvent.click(screen.getByRole('button', { name: 'Time Trial' }));
+      const countdown = gameState === 'playing' ? 0 : 3;
+      act(() => useGameStore.setState({ gameState, countdown, currentTime: 0 }));
+      const canvas = screen.getByTestId('r3f-canvas');
+      const loss = new Event('webglcontextlost', { cancelable: true });
+      fireEvent(canvas, loss);
+      expect(loss.defaultPrevented).toBe(true);
+      expect(screen.getByRole('alert')).toHaveTextContent('Graphics interrupted');
+      fireEvent.keyDown(window, { key: 'Escape' });
+      act(() => {
+        vi.advanceTimersByTime(4000);
+        triggerFrames(1 / 60, 3);
+      });
+      expect(useGameStore.getState()).toMatchObject({ gameState: 'paused', countdown, currentTime: 0 });
+      fireEvent(canvas, new Event('webglcontextrestored'));
+      expect(screen.getByRole('dialog')).toHaveAccessibleName('PAUSED');
+      fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+      expect(useGameStore.getState().gameState).toBe(gameState);
     });
 
     it('Test 1.5: Click on Continue on EndScreen transitions game back to menu', () => {

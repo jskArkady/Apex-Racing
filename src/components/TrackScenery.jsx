@@ -14,7 +14,9 @@ export default function TrackScenery({ assets }) {
         name="track-surface-wear"
         geometry={assets.trackSurfaceWearGeometry}
         material={assets.trackSurfaceWearMaterial}
-        castShadow
+        // Blended with the road, so it must precede every other transparent
+        // surface: sorted by circuit centre it could paint over the ghost car.
+        renderOrder={-1}
         receiveShadow
       />
       <mesh

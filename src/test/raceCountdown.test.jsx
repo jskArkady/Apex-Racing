@@ -11,7 +11,9 @@ it('waits for the HUD before counting down and stops while the HUD is unmounted'
   vi.useFakeTimers()
   useGameStore.getState().returnToMenu()
   useGameStore.getState().startGame('single')
-  const onReady = vi.fn()
+  const onReady = vi.fn(ready => {
+    if (ready) expect(screen.queryAllByTestId('trimesh-collider')).toHaveLength(2)
+  })
   const scene = render(<RaceScene track={getTrackPreset()} onReady={onReady} />)
   expect(onReady).toHaveBeenCalledWith(true)
 
@@ -31,4 +33,5 @@ it('waits for the HUD before counting down and stops while the HUD is unmounted'
   act(() => vi.advanceTimersByTime(2000))
   expect(useGameStore.getState().gameState).toBe('playing')
   scene.unmount()
+  expect(onReady).toHaveBeenLastCalledWith(false)
 })

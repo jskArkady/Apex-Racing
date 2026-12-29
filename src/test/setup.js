@@ -65,7 +65,8 @@ const isExpectedSceneMockMessage = (args) => {
     || message.includes('is unrecognized in this browser')
     || message.includes('React does not recognize the')
     || message.includes('for a non-boolean attribute')
-    || message.includes('THREE.WARNING: Multiple instances of Three.js');
+    || message.includes('THREE.WARNING: Multiple instances of Three.js')
+    || message.includes('THREE.Clock: This module has been deprecated');
 };
 
 console.error = (...args) => {
@@ -133,7 +134,8 @@ vi.mock('@react-three/fiber', async () => {
   const actual = await vi.importActual('@react-three/fiber');
   return {
     ...actual,
-    Canvas: ({ children, shadows, dpr, frameloop, gl }) => React.createElement('div', {
+    Canvas: ({ children, shadows, dpr, frameloop, gl, ref }) => React.createElement('div', {
+      ref,
       'data-testid': 'r3f-canvas',
       'data-shadows': String(Boolean(shadows)),
       'data-dpr': JSON.stringify(dpr),
@@ -235,8 +237,9 @@ vi.mock('@react-three/rapier', () => {
           linvelRef.current.z += impulse.z / mass;
         },
         applyTorqueImpulse: vi.fn(),
-        triggerCollisionEnter: ({ name: otherName = 'track-barriers', handle = 1 } = {}) => {
+        triggerCollisionEnter: ({ name: otherName = 'track-barriers', handle = 1, manifold } = {}) => {
           collisionEnterRef.current?.({
+            manifold,
             other: { rigidBodyObject: { name: otherName }, collider: { handle } },
           });
         },

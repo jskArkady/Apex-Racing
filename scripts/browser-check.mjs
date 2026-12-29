@@ -254,6 +254,70 @@ async function smoke() {
   }
   await delayedDownload();
   await failedDownload();
+  await preferencesAndRecovery();
+}
+
+async function preferencesAndRecovery() {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true,
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(60_000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const button = name => page.getByRole('button', { name, exact: true });
+  const graphics = page.getByRole('combobox', { name: 'Graphics' });
+  const canvas = page.locator('canvas');
+  await page.goto(url, { waitUntil: 'networkidle' });
+  await button('Settings').click();
+  await graphics.selectOption('low');
+  await page.getByRole('slider', { name: 'Audio volume' }).fill('25');
+  await page.reload({ waitUntil: 'networkidle' });
+  await button('Settings').click();
+  assert.equal(await graphics.inputValue(), 'low');
+  assert.equal(await page.getByRole('slider', { name: 'Audio volume' }).inputValue(), '25');
+  for (const [quality, dpr] of [['low', 0.75], ['high', 1.25], ['medium', 1]]) {
+    await graphics.selectOption(quality);
+    await page.waitForFunction(ratio => {
+      const canvas = document.querySelector('canvas');
+      return canvas.clientWidth > 0 && canvas.width === Math.floor(canvas.clientWidth * ratio);
+    }, dpr);
+  }
+  await page.locator('.settings-panel').screenshot({ path: `${output}/racing-${label}-settings.png` });
+  await button('Done').click();
+  const circuits = await page.getByRole('radio').count();
+  await page.getByRole('button', { name: /Championship/ }).click();
+  await waitPlaying(page);
+  assert.ok((await page.locator('.hud-race-position').textContent()).includes(`Round 1/${circuits} · Position`));
+  // The release occurs outside this window. No keyup arrives before Resume.
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW' }));
+    window.dispatchEvent(new Event('blur'));
+  });
+  await button('Resume').click();
+  await waitPlaying(page);
+  await page.waitForTimeout(800);
+  assert.equal(Number(await page.locator('.speed-display strong').innerText()), 0);
+  const start = await position(page);
+  await button('Accelerate').focus();
+  await page.keyboard.down('Space');
+  await waitMovement(page, start);
+  await page.keyboard.up('Space');
+
+  const extension = await canvas.evaluateHandle(el => el.getContext('webgl2').getExtension('WEBGL_lose_context'));
+  await extension.evaluate(ext => ext.loseContext());
+  await page.getByRole('alert').filter({ hasText: 'Graphics interrupted' }).waitFor();
+  await page.keyboard.press('Escape');
+  const paused = await position(page);
+  await page.waitForTimeout(800);
+  assert.deepEqual(await position(page), paused, 'Context loss must freeze the car');
+  await extension.evaluate(ext => ext.restoreContext());
+  await button('Resume').click();
+  await waitPlaying(page);
+  assert.deepEqual(errors, []);
+  runs.push({ preferences: true, keyboardRecovery: true, contextRecovery: true, passed: true });
+  console.log('PASS preferences, keyboard and graphics recovery');
+  await context.close();
 }
 
 async function position(page) {

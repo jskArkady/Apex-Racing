@@ -68,6 +68,11 @@ delayed race downloads, cancel/retry, pause during loading, Time Trial without
 AI, and a failed download followed by reload recovery. Storage writes on race
 completion are covered by the store tests, not by simulated browser finishes.
 
+A separate touch-enabled Chromium case reloads saved settings, checks the
+canvas resolution at each quality level and starts a championship. It covers
+missing keyup on blur, Space activation of the focused accelerator, and
+WebGL loss and restoration using `WEBGL_lose_context`.
+
 `npm run test:browser:lap` additionally drives a full Time Trial lap on all four
 circuits in production Chromium. The test driver follows sampled circuit geometry
 through keyboard events and reads the existing minimap telemetry and HUD. It does
@@ -130,7 +135,16 @@ npm run measure:race
 # Compare a preserved build with the same current measurement script:
 node scripts/browser-check.mjs measure-race /tmp/apex-before first-race-before
 node scripts/browser-check.mjs measure-race dist first-race-after
+# Measure one preset per run, with a unique result label for comparison.
+GRAPHICS_QUALITY=low BROWSER_TRACK=apex_gp node scripts/browser-check.mjs measure-race dist apex-low
 ```
+
+Set `GRAPHICS_QUALITY` to `low`, `medium` or `high` to select the preset via
+Settings. After movement begins the driver holds the throttle for at least
+two more seconds. `frameIntervalMedianMs` and `frameIntervalCount` report the
+median interval between animation frames and the number of intervals sampled.
+Compare runs on the same browser and hardware. Without this option the driver
+uses the default graphics and releases the throttle after detecting movement.
 
 JSON results include all samples, resource download timings/encoded bytes and
 per-track minimum, median and maximum. Time zero is the captured Start Race
@@ -145,7 +159,8 @@ click. The milestones are:
   throttle. This includes input dispatch, acceleration and observation delay.
 - `jsDownloadEndMs` and `imageDownloadEndMs`: last deferred JS/image response
   relative to the click. Image download completion does not imply GPU upload
-  or shader readiness. Menu/selected-sky downloads finish before the click.
+  or shader readiness. The menu loads the selected sky before the click.
+  Medium and High reuse that texture when building the reflection probe.
 - `postJsToCountdownMs`: elapsed time between the last JS response and HUD
   readiness. It combines module evaluation, physics initialization, geometry,
   React work and rendering delays; it is not a separate physics benchmark.

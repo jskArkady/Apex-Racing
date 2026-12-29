@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useGameStore } from './gameStore'
 import { DEFAULT_TRACK_ID, TRACK_PRESETS } from '../utils/trackData'
 import { championshipStandings } from '../utils/championship'
+import { ghostRecorder } from '../utils/ghostLap'
 import { loadLapRecords } from '../utils/lapRecords'
 
 const initial = useGameStore.getState()
@@ -17,6 +18,8 @@ beforeEach(() => {
   localStorage.clear()
   useGameStore.setState({ ...initial, personalBests: {}, lapRecords: {} }, true)
 })
+
+afterEach(() => vi.restoreAllMocks())
 
 describe('sector timing', () => {
   it('scores every circuit once and rolls back a retried result', () => {
@@ -34,7 +37,17 @@ describe('sector timing', () => {
         useGameStore.setState({ gameState: 'playing' })
         passLap(100)
       }
+      const finished = state()
       state().nextChampionshipRound()
+      if (round + 1 < TRACK_PRESETS.length) {
+        expect(state()).toMatchObject({
+          raceSessionId: finished.raceSessionId + 1,
+          gameState: 'countdown', countdown: 3, bestLapTime: 0,
+          currentSplits: [], lastLapSplits: [], totalTime: 0,
+          personalBests: { [tracks[round]]: 100 },
+        })
+        expect(state().racers).not.toBe(finished.racers)
+      }
     }
     expect(tracks).toEqual(TRACK_PRESETS.map(track => track.id))
     expect(state().gameState).toBe('finished')
@@ -61,6 +74,41 @@ describe('sector timing', () => {
     state().restartRace()
     expect(state().maxLaps).toBe(3)
     expect(state().raceOptions.difficulty).toBe('easy')
+  })
+
+  it('completes the ghost on every accepted lap and only replaces the fastest record', () => {
+    state().updateRaceOptions({ laps: 3 })
+    state().startGame('time_trial')
+    useGameStore.setState({ gameState: 'playing' })
+    const { raceSessionId } = state()
+    const samples = [[0, 1, 0, 0, 0, 0, 0, 1], [100, 2, 0, 0, 0, 0, 0, 1]]
+    const complete = vi.spyOn(ghostRecorder, 'complete')
+      .mockReturnValueOnce(samples)
+      .mockReturnValue(null)
+
+    state().passCheckpoint(0)
+    expect(complete).not.toHaveBeenCalled()
+    passLap(100)
+    const first = loadLapRecords()[DEFAULT_TRACK_ID]
+    expect(first.samples).toEqual(samples)
+    passLap(110)
+    expect(loadLapRecords()[DEFAULT_TRACK_ID]).toEqual(first)
+    passLap(90)
+    expect(loadLapRecords()[DEFAULT_TRACK_ID]).toEqual({
+      time: 90, splits: [36, 63, 90], samples: null,
+    })
+    expect(complete.mock.calls).toEqual([[raceSessionId, 100], [raceSessionId, 110], [raceSessionId, 90]])
+  })
+
+  it('finishes explicitly without synthesizing a checkpoint, split or ghost', () => {
+    state().startGame('time_trial')
+    useGameStore.setState({ gameState: 'playing', currentTime: 50, currentSplits: [20, 40] })
+    const complete = vi.spyOn(ghostRecorder, 'complete')
+    state().finishGame()
+    expect(complete).not.toHaveBeenCalled()
+    expect(loadLapRecords()).toEqual({})
+    expect(state().personalBests[DEFAULT_TRACK_ID]).toBe(50)
+    expect(state().racers[0]).toMatchObject({ finished: true, lastCheckpointTime: 0 })
   })
   it('records ordered sectors and compares the same point of the best lap', () => {
     state().startGame('time_trial')

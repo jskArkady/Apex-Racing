@@ -227,6 +227,25 @@ const getNormalizedCheckpoint = (r) => {
   return -1;
 };
 
+// Only two active racers need a progress comparison. A zero for equal finish
+// times is final, even when their last reported positions or scores differ.
+const compareRaceStatus = (a, b) => {
+  const invalidA = !a || typeof a !== 'object';
+  const invalidB = !b || typeof b !== 'object';
+  if (invalidA && invalidB) return 0;
+  if (invalidA) return 1;
+  if (invalidB) return -1;
+
+  const finishedA = isFinished(a);
+  const finishedB = isFinished(b);
+  if (finishedA !== finishedB) return finishedA ? -1 : 1;
+  if (!finishedA) return null;
+
+  const timeA = getFinishedTime(a);
+  const timeB = getFinishedTime(b);
+  return timeA === timeB ? 0 : timeA - timeB;
+};
+
 /**
  * Racer sorting (simple progress score based).
  * Sorts racers based on their simple cumulative progress score in descending order.
@@ -240,24 +259,8 @@ export function sortRacers(racers) {
   }
 
   return [...racers].sort((a, b) => {
-    const isInvalid = (r) => !r || typeof r !== 'object';
-    const invalidA = isInvalid(a);
-    const invalidB = isInvalid(b);
-    if (invalidA && invalidB) return 0;
-    if (invalidA) return 1;
-    if (invalidB) return -1;
-
-    const finishedA = isFinished(a);
-    const finishedB = isFinished(b);
-    if (finishedA !== finishedB) {
-      return finishedA ? -1 : 1;
-    }
-    if (finishedA && finishedB) {
-      const timeA = getFinishedTime(a);
-      const timeB = getFinishedTime(b);
-      if (timeA === timeB) return 0;
-      return timeA - timeB;
-    }
+    const order = compareRaceStatus(a, b);
+    if (order !== null) return order;
 
     const rawScoreA = a.score ?? a.progress ?? ((a.lap ?? 0) * 100 + (a.checkpointProgress ?? a.progressVal ?? 0));
     const rawScoreB = b.score ?? b.progress ?? ((b.lap ?? 0) * 100 + (b.checkpointProgress ?? b.progressVal ?? 0));
@@ -282,24 +285,8 @@ export function sortRacersWithCheckpoints(racers) {
   }
 
   return [...racers].sort((a, b) => {
-    const isInvalid = (r) => !r || typeof r !== 'object';
-    const invalidA = isInvalid(a);
-    const invalidB = isInvalid(b);
-    if (invalidA && invalidB) return 0;
-    if (invalidA) return 1;
-    if (invalidB) return -1;
-
-    const finishedA = isFinished(a);
-    const finishedB = isFinished(b);
-    if (finishedA !== finishedB) {
-      return finishedA ? -1 : 1;
-    }
-    if (finishedA && finishedB) {
-      const timeA = getFinishedTime(a);
-      const timeB = getFinishedTime(b);
-      if (timeA === timeB) return 0;
-      return timeA - timeB;
-    }
+    const order = compareRaceStatus(a, b);
+    if (order !== null) return order;
 
     // 1. Compare Lap (descending)
     const rawLapA = a.lap ?? 0;

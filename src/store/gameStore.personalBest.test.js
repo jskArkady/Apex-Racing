@@ -30,6 +30,20 @@ describe('track personal best persistence', () => {
     })
   }
 
+  it('loads valid v1 records per circuit without accepting invalid times or unknown tracks', async () => {
+    localStorage.setItem('apex-racing:personal-bests:v1', JSON.stringify({
+      [DEFAULT_TRACK_ID]: 41.25,
+      harbour_street: '52',
+      temple_speedway: 86400,
+      silverstone_gp: 0,
+      unknown: 39,
+    }))
+    vi.resetModules()
+    const { useGameStore: freshStore } = await import('./gameStore')
+    expect(freshStore.getState()).toMatchObject({ bestLapTime: 41.25 })
+    expect(freshStore.getState().personalBests).toEqual({ [DEFAULT_TRACK_ID]: 41.25 })
+  })
+
   it('retains the fastest valid lap across restart and menu transitions', () => {
     completeTimeTrial(42.5)
 

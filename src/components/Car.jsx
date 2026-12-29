@@ -21,6 +21,7 @@ import { getStartGridPose, getTrackPoseAtProgress } from '../utils/startGrid'
 import FormulaCar from './FormulaCar'
 import {
   createWrongWayState,
+  getRecoveryTarget,
   isReverseCheckpointCrossing,
   PLAYER_TRANSLATION_REASON,
   resetWrongWayState,
@@ -28,13 +29,26 @@ import {
   updateWrongWayState
 } from '../utils/drivingGuards'
 import {
-  calculateVehicleActuation,
   getBrakingForce,
   getContinuousGripScale,
   getForwardEngineForce,
   VEHICLE_COLLIDER_HALF_EXTENTS,
   VEHICLE_DYNAMICS
 } from '../utils/vehicleDynamics'
+import {
+  applyDriveImpulses,
+  calculateDriveImpulses,
+  createVehiclePhysics,
+  readVehicleKinematics,
+} from '../utils/vehiclePhysics'
+import {
+  createVehicleMotion,
+  recordVehicleContact,
+  refreshVehicleContact,
+  resetVehicleMotion,
+  setVehicleCommand,
+  updateVehicleMotion,
+} from '../utils/vehicleMotion'
 import {
   createProgressGuardState,
   didConfirmForwardSeamCrossing,
@@ -57,19 +71,13 @@ const RECOVERY_DIRECTION_GRACE_SECONDS = 0.4
 const LOCAL_PROJECTION_MAX_FRAME_DELTA = 0.25
 const WORLD_UP = new THREE.Vector3(0, 1, 0)
 const tempPosition = new THREE.Vector3()
-const tempVelocity = new THREE.Vector3()
-const tempCarQuaternion = new THREE.Quaternion()
-const tempForward = new THREE.Vector3()
-const tempRight = new THREE.Vector3()
-const tempForce = new THREE.Vector3()
-const tempTorqueBuffers = [new THREE.Vector3(), new THREE.Vector3()]
-const tempLateralCorrection = new THREE.Vector3()
 const tempFlatTrackTangent = new THREE.Vector3()
 const tempTrackTangent = new THREE.Vector3()
 const tempCheckpointPosition = new THREE.Vector3()
 const tempCaptureProjectedTarget = new THREE.Vector3()
 const tempCaptureProjectedCar = new THREE.Vector3()
 const tempCaptureTrackPoint = new THREE.Vector3()
+const tempRoadOutward = new THREE.Vector3()
 const DRIVING_CONTROL_NAMES = [
   'forward',
   'backward',
@@ -141,7 +149,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
   const telemetryElapsedRef = useRef(0)
   const racerReportElapsedRef = useRef(0)
   const lastRacerReportRef = useRef({ lap: 1, nextCheckpointIndex: 1 })
-  const torqueBufferIndexRef = useRef(0)
+  const physics = useMemo(createVehiclePhysics, [])
   const skipNextActuationRef = useRef(false)
   const collisionEscapeSecondsRef = useRef(0)
   const collisionEscapeActiveRef = useRef(false)
@@ -151,6 +159,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
   const collisionsRef = useRef(0)
   const playerPositionRef = useRef({ x: 0, z: 0, vx: 0, vz: 0, color: '#ff3366' })
   const mergedControlsRef = useRef(mergeDrivingControlSources())
+  const motion = useMemo(createVehicleMotion, [])
   const physicsSampleRef = useRef({
     position: null,
     velocity: null,
@@ -187,6 +196,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
       collisionEscapeSecondsRef.current = 0
       collisionEscapeActiveRef.current = false
       blockingCollisionHandlesRef.current.clear()
+      resetVehicleMotion(motion)
       captureFrameTimesRef.current.length = 0
       recoveryAnchorRef.current = {
         nextCheckpointIndex: 1,
@@ -238,7 +248,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
         )
       }
     }
-  }, [gameMode, gameState, raceSessionId, resetCamera, setDrivingBackwards, startPose.lateralOffset, startPose.position, startPose.progress, startPose.rotation, trackLength])
+  }, [gameMode, gameState, motion, raceSessionId, resetCamera, setDrivingBackwards, startPose.lateralOffset, startPose.position, startPose.progress, startPose.rotation, trackLength])
 
   useEffect(() => {
     return () => {
@@ -260,19 +270,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
     }
     const linVel = body.linvel()
     const rot = body.rotation()
-    const velocity = tempVelocity.set(linVel.x, linVel.y, linVel.z)
-    const carQuaternion = tempCarQuaternion.set(rot.x, rot.y, rot.z, rot.w)
-    const forwardVector = tempForward.set(0, 0, -1).applyQuaternion(carQuaternion)
-    forwardVector.y = 0
-    if (forwardVector.lengthSq() < 1e-6) {
-      forwardVector.set(0, 0, -1)
-    } else {
-      forwardVector.normalize()
-    }
-    const rightVector = tempRight.set(-forwardVector.z, 0, forwardVector.x)
-    const forwardSpeed = velocity.dot(forwardVector)
-    const lateralSpeed = velocity.dot(rightVector)
-    const horizontalSpeed = Math.hypot(velocity.x, velocity.z)
+    const { forwardSpeed, speed: horizontalSpeed, command } = readVehicleKinematics(physics, rot, linVel)
     const forwardRequested = controls.forward === true
     const backwardRequested = controls.backward === true
     const throttleInput = Number(forwardRequested) - Number(backwardRequested)
@@ -300,21 +298,14 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
       brakingForce = getBrakingForce(longitudinalSpeed, true)
     }
 
-    const gripScale = getContinuousGripScale(
-      horizontalSpeed,
-      steeringInput,
-      brakingForce > 0 ? 1 : 0,
-    )
-    const actuation = calculateVehicleActuation({
-      engineForce,
-      brakingForce,
-      steeringInput: forwardSpeed < -0.1 ? -steeringInput : steeringInput,
-      forwardSpeed,
-      lateralSpeed,
-      mass: body.mass(),
-      delta: world?.timestep || VEHICLE_DYNAMICS.physicsStep,
-      gripScale,
-    })
+    setVehicleCommand(motion, steeringInput, engineForce, brakingForce)
+    refreshVehicleContact(motion, body, blockingCollisionHandlesRef.current, world)
+
+    command.engineForce = engineForce
+    command.brakingForce = brakingForce
+    command.steeringInput = forwardSpeed < -0.1 ? -steeringInput : steeringInput
+    command.gripScale = getContinuousGripScale(horizontalSpeed, steeringInput, brakingForce > 0 ? 1 : 0)
+    const actuation = calculateDriveImpulses(physics, body, world?.timestep)
     const isSteeringAgainstContact = throttleInput > 0
       && steeringInput !== 0
       && !controls.brake
@@ -336,38 +327,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
     }
     collisionEscapeActiveRef.current = collisionEscapeActive
 
-    body.applyImpulse(
-      tempForce.copy(forwardVector).multiplyScalar(actuation.forwardImpulse),
-      true,
-    )
-    const torqueVec = tempTorqueBuffers[torqueBufferIndexRef.current]
-      .set(0, actuation.steeringImpulse, 0)
-    torqueBufferIndexRef.current = 1 - torqueBufferIndexRef.current
-    body.applyTorqueImpulse(torqueVec, true)
-    body.applyImpulse(
-      tempLateralCorrection.copy(rightVector).multiplyScalar(actuation.lateralImpulse),
-      true,
-    )
-
-    if (actuation.steeringForce !== 0 && typeof body.setAngvel === 'function') {
-      const angularVelocity = typeof body.angvel === 'function'
-        ? body.angvel()
-        : { x: 0, y: 0, z: 0 }
-      const steeringDirection = Math.sign(actuation.steeringForce)
-      const minimumYawRate = steeringDirection * (collisionEscapeActive
-        ? VEHICLE_DYNAMICS.collisionEscapeYawRate
-        : 0.22 + actuation.steeringSpeedFactor * 0.28)
-      if (Math.abs(angularVelocity.y) < Math.abs(minimumYawRate)) {
-        const yawBlend = collisionEscapeActive
-          ? 1
-          : Math.min(10 * actuation.controlDelta, 1)
-        body.setAngvel({
-          x: angularVelocity.x,
-          y: THREE.MathUtils.lerp(angularVelocity.y, minimumYawRate, yawBlend),
-          z: angularVelocity.z,
-        }, true)
-      }
-    }
+    applyDriveImpulses(physics, body, collisionEscapeActive)
   })
 
   useFrame((state, delta) => {
@@ -433,47 +393,30 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
       ghostRecorder.invalidate(raceSessionId)
       skipNextActuationRef.current = true
       const recoveryState = useGameStore.getState()
-      const checkpointCount = Number.isFinite(recoveryState.totalCheckpoints) && recoveryState.totalCheckpoints > 0
-        ? Math.floor(recoveryState.totalCheckpoints)
-        : 10
-      const nextCheckpointIndex = Number.isFinite(recoveryState.nextCheckpointIndex)
-        ? Math.min(checkpointCount - 1, Math.max(0, Math.floor(recoveryState.nextCheckpointIndex)))
-        : 0
-      // nextCheckpointIndex=0 now means CP9 was validated and the car still
-      // has to cross the start/finish line. The previous checkpoint is thus
-      // always the wrapped predecessor (initial races start by targeting CP1).
-      const hasNotReachedFirstCheckpoint = recoveryState.lap === 1
-        && nextCheckpointIndex === 1
-        && playerLastCheckpointTimeRef.current === 0
-      const recoveryCheckpointIndex = (nextCheckpointIndex - 1 + checkpointCount) % checkpointCount
+      const { nextCheckpointIndex, useStartGrid, progress } = getRecoveryTarget({
+        totalCheckpoints: recoveryState.totalCheckpoints,
+        nextCheckpointIndex: recoveryState.nextCheckpointIndex,
+        lap: recoveryState.lap,
+        lastCheckpointTime: playerLastCheckpointTimeRef.current,
+        startProgress: startPose.progress,
+      })
       const trustedAnchor = recoveryAnchorRef.current
-      const hasMatchingAnchor = trustedAnchor
-        && trustedAnchor.nextCheckpointIndex === nextCheckpointIndex
-      const recoveryProgress = hasMatchingAnchor
-        ? trustedAnchor.progress
-        : hasNotReachedFirstCheckpoint
-          ? startPose.progress
-          : recoveryCheckpointIndex / checkpointCount
-      // Before CP1, recovery returns to the player's own grid slot. Resetting
-      // to CP0 would jump a rear-row starter thirteen metres forward.
-      const fallbackPoint = hasNotReachedFirstCheckpoint
-        ? { x: startPose.position[0], y: startPose.position[1], z: startPose.position[2] }
-        : (() => {
-            const point = trackCurve.getPointAt(recoveryProgress)
-            return { x: point.x, y: point.y + 1, z: point.z }
-          })()
-      const recoveryPosition = hasMatchingAnchor
-        ? trustedAnchor.position
-        : fallbackPoint
-      const recoveryTangent = hasMatchingAnchor
-        ? new THREE.Vector3(
-            trustedAnchor.tangent.x,
-            trustedAnchor.tangent.y,
-            trustedAnchor.tangent.z
-          )
-        : hasNotReachedFirstCheckpoint
-          ? startPose.tangent.clone()
-          : trackCurve.getTangentAt(recoveryProgress)
+      const hasMatchingAnchor = trustedAnchor?.nextCheckpointIndex === nextCheckpointIndex
+      const recoveryProgress = hasMatchingAnchor ? trustedAnchor.progress : progress
+      let recoveryPosition
+      let recoveryTangent
+      if (hasMatchingAnchor) {
+        recoveryPosition = trustedAnchor.position
+        recoveryTangent = trustedAnchor.tangent
+      } else if (useStartGrid) {
+        const [x, y, z] = startPose.position
+        recoveryPosition = { x, y, z }
+        recoveryTangent = startPose.tangent
+      } else {
+        const point = trackCurve.getPointAt(recoveryProgress)
+        recoveryPosition = { x: point.x, y: point.y + 1, z: point.z }
+        recoveryTangent = trackCurve.getTangentAt(recoveryProgress)
+      }
       const recoveryDirection = new THREE.Vector3(recoveryTangent.x, 0, recoveryTangent.z).normalize()
       const recoveryRotation = createTrackYawRotation(recoveryDirection)
 
@@ -511,7 +454,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
         recoveryProgress,
         hasMatchingAnchor
           ? trustedAnchor.centerlineDistance
-          : hasNotReachedFirstCheckpoint ? Math.abs(startPose.lateralOffset) : 0,
+          : useStartGrid ? Math.abs(startPose.lateralOffset) : 0,
         0,
         Math.max(frameDelta, 1 / 120),
         trackLength
@@ -557,9 +500,8 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
       recoveryDirectionGraceRef.current - frameDelta
     )
 
-    // Create Three.js vectors for math
-    const velocity = tempVelocity.set(linVel.x, linVel.y, linVel.z)
-    const currentSpeed = Math.hypot(velocity.x, velocity.z)
+    const { velocity, forward: forwardVector, speed: currentSpeed, lateralSpeed } =
+      readVehicleKinematics(physics, rot, linVel)
     const speedKmH = currentSpeed * 3.6
     if (captureRequest && frameDelta > 0) {
       const frameTimes = captureFrameTimesRef.current
@@ -567,18 +509,6 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
       if (frameTimes.length > 180) frameTimes.shift()
     }
     
-    // Determine forward vector
-    const carQuaternion = tempCarQuaternion.set(rot.x, rot.y, rot.z, rot.w)
-    const forwardVector = tempForward.set(0, 0, -1).applyQuaternion(carQuaternion)
-    // Engine and steering operate in the road plane. Applying the full pitched
-    // or rolled quaternion can push the car into the road and rotate it around
-    // its local tilted axis after a collision.
-    forwardVector.y = 0
-    if (forwardVector.lengthSq() < 1e-6) {
-      forwardVector.set(0, 0, -1)
-    } else {
-      forwardVector.normalize()
-    }
     // Update telemetry HUD and Audio
     const rpm = Math.min(8000, 1000 + Math.abs(speedKmH) * 30)
     const gear = Math.max(1, Math.ceil(Math.abs(speedKmH) / 50))
@@ -674,9 +604,18 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
     }
     const closestT = projection.progress
     const minDistance = projection.centerlineDistance
-    audioEngine.updateDriving?.(currentSpeed,
-      velocity.x * -forwardVector.z + velocity.z * forwardVector.x,
-      minDistance > raceTrack.roadWidth / 2)
+    audioEngine.updateDriving?.(currentSpeed, lateralSpeed, minDistance > raceTrack.roadWidth / 2)
+    updateVehicleMotion(
+      motion,
+      pos,
+      linVel,
+      forwardVector,
+      frameDelta,
+      raceTrack.roadWidth / 2 - minDistance,
+      trackCurve.getPointAt(closestT, tempRoadOutward).sub(posVec).negate(),
+      blockingCollisionHandlesRef.current.size > 0,
+    )
+    racerTelemetry.motion.player = motion
 
     const hasContinuousProgress = updateProgressGuardState(
       progressGuardRef.current,
@@ -875,7 +814,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
       linearDamping={VEHICLE_DYNAMICS.linearDamping}
       angularDamping={VEHICLE_DYNAMICS.angularDamping}
       enabledRotations={[false, true, false]}
-      onCollisionEnter={({ other }) => {
+      onCollisionEnter={({ other, manifold }) => {
         // The chassis is always touching the road. Only non-road contacts may
         // arm the low-speed escape yaw; otherwise a normal road stop can turn
         // into an unexplained in-place 90-degree rotation.
@@ -883,6 +822,11 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
         if (useGameStore.getState().gameState === 'playing') collisionsRef.current += 1
         const impactVelocity = bodyRef.current?.linvel()
         if (impactVelocity) audioEngine.playImpact?.(Math.hypot(impactVelocity.x, impactVelocity.z))
+        const contact = recordVehicleContact(motion, bodyRef.current?.translation(), manifold)
+        if (contact) {
+          const rival = racerTelemetry.motion[other?.rigidBodyObject?.name]
+          racerTelemetry.addImpact(contact, motion, rival?.speed > motion.speed ? rival : motion)
+        }
         const handle = other?.collider?.handle
         if (Number.isFinite(handle)) blockingCollisionHandlesRef.current.add(handle)
       }}
@@ -907,7 +851,7 @@ export default function Car({ track = getTrackPreset(), captureRequest = null })
         restitution={0.2}
       />
       <group ref={visualRef}>
-        <FormulaCar color="#ef3157" accent="#f4f6ef" isPlayer rigidBodyRef={bodyRef} />
+        <FormulaCar color="#ef3157" accent="#f4f6ef" isPlayer rigidBodyRef={bodyRef} motion={motion} />
       </group>
     </RigidBody>
   )

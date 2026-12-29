@@ -14,7 +14,7 @@ Apex Racing is a browser-based 3D circuit racing game built with React, Three.js
 - Chase camera, minimap, checkpoints, live position, lap timing, gear, RPM, and wrong-way feedback
 - Procedural Web Audio engine, tyre-slip, road/off-road and collision sounds
 - Keyboard and multitouch controls
-- Fixed high-quality graphics with shadows; settings provide audio volume control
+- Three graphics presets, volume control and an in-game driving guide
 
 ## Circuits
 
@@ -85,6 +85,22 @@ share a place. "Next Round" advances, while "Race Again" replaces the current
 round result without double-counting points. Quitting to the menu ends the cup;
 championship progress is not persisted across page reloads.
 
+## Graphics and preferences
+
+Open **Settings** in the main menu to change graphics quality or volume and
+review the controls. All presets use the same physics, timing and track layout.
+
+| Quality | Pixel ratio | Shadow map | Sky reflections | Particle rate |
+| --- | --- | --- | --- | --- |
+| Low | 0.75 | Off | Off | 25% |
+| Medium | 1 | 768 | 128 | 50% |
+| High (default) | 1–1.25 | 1536 | 256 | 100% |
+
+Low also simplifies rival cars and skips their livery textures. If the game
+feels slow, try Low first. Graphics, volume, laps, AI difficulty and the ghost
+toggle are saved in this browser. With storage blocked or full, changes apply
+for the current page session.
+
 ## Controls
 
 | Input | Action |
@@ -97,6 +113,10 @@ championship progress is not persisted across page reloads.
 | `Esc` | Pause or resume |
 
 On touch devices, use the on-screen steering, throttle, brake/reverse, recovery, and pause controls. Multitouch allows steering and pedal input at the same time.
+
+Switching away from the game releases driving inputs and pauses the race.
+If the browser loses its WebGL context, the race stays paused until the
+display recovers and you choose **Resume**.
 
 ## Quality checks
 
@@ -121,16 +141,30 @@ readiness for all circuits under repeatable network conditions.
 ## Project layout
 
 - `src/App.jsx` — 3D scene and game-flow composition
+- `src/components/useRaceControls.js` / `useVisualCapture.js` — input and WebGL recovery, and development-only capture requests
 - `src/components/Car.jsx` — player controls, physics and checkpoint progression
 - `src/components/useChaseCamera.js` — camera framing, follow and recovery snaps
+- `src/components/RaceReflections.jsx` — one-time sky reflection probe for race materials
+- `src/components/FormulaCar.jsx` — assembles the bodywork, wheels, mechanical parts and lights from the corresponding `formula*.js` modules
+- `src/components/useSharedFormulaAssets.js` — lifetime of shared car textures, materials and brake glow
+- `src/components/RaceEffects.jsx` — tyre smoke, kerb dust, sparks and skid marks for every car
 - `src/components/GhostCar.jsx` — collision-free best-lap playback
 - `src/components/Opponents.jsx` — AI vehicle behavior and race progress
 - `src/components/Track.jsx` — composition of track assets, physical surface and scenery
-- `src/components/useTrackAssets.js` — geometry/material creation and disposal
+- `src/components/useTrackAssets.js` — circuit asset lifetime, collider arguments and light placement
+- `src/components/track/assets/` — shared and circuit-specific geometry, texture and material creation
+- `src/components/trackGeometry.js` — public geometry exports and circuit scenery assembly
+- `src/components/track/geometry/` — shared track layouts, mesh helpers, road and barrier colliders, kerbs and trackside structures
+- `src/components/track/venues/` — circuit-specific layouts and landmarks for Apex, Harbour, Temple and Silverstone
 - `src/components/TrackSurface.jsx` / `TrackScenery.jsx` — physics and visual rendering boundaries
+- `src/utils/vehiclePhysics.js` / `vehicleDynamics.js` — per-car physics state, shared driving forces and Rapier impulses
+- `src/utils/vehicleMotion.js` — presentation-only slip, braking, steering and contact signals
 - `src/utils/racerTelemetry.js` — non-reactive live vehicle samples and read-only browser diagnostics
 - `src/store/gameStore.js` — race state, timing, settings, and telemetry
+- `src/utils/gamePreferences.js` / `personalBests.js` — browser storage and validation for preferences and circuit records
 - `src/ui/` — menus, HUD, pause screen, and results
+- `src/ui/CircuitPreview.jsx` / `trackProjection.js` — circuit preview and aspect-preserving map placement shared with the HUD
+- `src/index.css` — loads the stylesheets in `src/styles/` in cascade order
 - `src/utils/` — track data, audio, visual cues, and shared helpers
 - `src/test/` — gameplay, physics, UI, and regression tests
 

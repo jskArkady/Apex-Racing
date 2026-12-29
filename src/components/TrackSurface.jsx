@@ -1,4 +1,5 @@
 import { RigidBody, TrimeshCollider } from '@react-three/rapier'
+import { skipSkyReflectionsWhenMatte } from '../utils/matteMaterial'
 
 export default function TrackSurface({ track: activeTrack, assets }) {
   const trackBounds = activeTrack.bounds
@@ -17,6 +18,7 @@ export default function TrackSurface({ track: activeTrack, assets }) {
         <mesh receiveShadow>
           <boxGeometry args={[infieldWidth, 2, infieldDepth]} />
           <meshStandardMaterial
+            ref={material => { skipSkyReflectionsWhenMatte(material) }}
             color={activeTrack.theme.groundColor}
             map={assets.infieldAlbedoTexture}
             roughness={1}

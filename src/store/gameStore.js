@@ -4,8 +4,15 @@ import { finishChampionshipRound } from '../utils/championship';
 import { create } from 'zustand';
 import { loadLapRecords, saveLapRecords, recordSector } from '../utils/lapRecords';
 import { handleCheckpointPass, sortRacersWithCheckpoints, getRacerRank } from '../utils/raceLogic';
-import { RACE_LAPS, LAP_OPTIONS, AI_DIFFICULTIES, DEFAULT_RACE_OPTIONS } from '../utils/raceConfig';
+import { RACE_LAPS, LAP_OPTIONS, DEFAULT_RACE_OPTIONS } from '../utils/raceConfig';
+import { loadPreferences, normalizeRaceOptions, normalizeSettings, savePreferences } from '../utils/gamePreferences';
+import {
+  getPersonalBest, loadPersonalBests, sanitizePersonalBests, savePersonalBests, updatePersonalBest
+} from '../utils/personalBests';
 import { DEFAULT_TRACK_ID, isTrackId, TRACK_PRESETS } from '../utils/trackData';
+
+export { PREFERENCES_STORAGE_KEY } from '../utils/gamePreferences';
+export { PERSONAL_BEST_STORAGE_KEY } from '../utils/personalBests';
 
 const createRacers = (gameMode = 'single') => [
   { id: 'player', lap: 1, nextCheckpointIndex: 1, lastCheckpointTime: 0, finished: false, totalTime: 0, currentTime: 0 },
@@ -23,58 +30,6 @@ const nextRaceSessionId = (value) => (
 );
 
 const normalizeTrackId = (trackId) => isTrackId(trackId) ? trackId : DEFAULT_TRACK_ID;
-export const PERSONAL_BEST_STORAGE_KEY = 'apex-racing:personal-bests:v1';
-
-const sanitizePersonalBests = (value) => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter(([trackId, time]) => (
-      isTrackId(trackId)
-      && Number.isFinite(time)
-      && time > 0
-      && time < 24 * 60 * 60
-    ))
-  );
-};
-
-const loadPersonalBests = () => {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return {};
-    return sanitizePersonalBests(JSON.parse(
-      window.localStorage.getItem(PERSONAL_BEST_STORAGE_KEY) ?? '{}'
-    ));
-  } catch {
-    return {};
-  }
-};
-
-const savePersonalBests = (personalBests) => {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(
-      PERSONAL_BEST_STORAGE_KEY,
-      JSON.stringify(sanitizePersonalBests(personalBests))
-    );
-  } catch {
-    // Storage can be unavailable in privacy mode. Race completion must remain
-    // functional even when persistence is denied.
-  }
-};
-
-const updatePersonalBest = (personalBests, trackId, lapTime) => {
-  const safeBests = sanitizePersonalBests(personalBests);
-  if (!isTrackId(trackId) || !Number.isFinite(lapTime) || lapTime <= 0) {
-    return safeBests;
-  }
-  const currentBest = safeBests[trackId];
-  if (Number.isFinite(currentBest) && currentBest <= lapTime) return safeBests;
-  return { ...safeBests, [trackId]: lapTime };
-};
-
-const getPersonalBest = (personalBests, trackId) => {
-  const value = personalBests?.[normalizeTrackId(trackId)];
-  return Number.isFinite(value) && value > 0 ? value : 0;
-};
 
 const TOUCH_CONTROL_NAMES = [
   'forward',
@@ -99,35 +54,21 @@ const hasActiveTouchControl = (controls) => (
   controls && TOUCH_CONTROL_NAMES.some((name) => controls[name] === true)
 );
 
-const createRaceReset = (
+const createRaceFields = (gameMode, selectedTrackId, personalBests) => ({
   gameMode,
-  gameState = 'countdown',
-  previousSessionId = 0,
-  selectedTrackId = DEFAULT_TRACK_ID,
-  personalBests = {},
-  raceOptions = DEFAULT_RACE_OPTIONS
-) => {
-  racerTelemetry.reset();
-  const safeTrackId = normalizeTrackId(selectedTrackId);
-  return {
-  gameState,
-  gameMode,
-  selectedTrackId: safeTrackId,
-  raceSessionId: nextRaceSessionId(previousSessionId),
+  selectedTrackId,
   currentSplits: [],
   lastLapSplits: [],
   lastSector: 0,
   sectorTime: 0,
   sectorDelta: null,
   lap: 1,
-  maxLaps: LAP_OPTIONS.includes(raceOptions.laps) ? raceOptions.laps : RACE_LAPS,
   position: 1,
   totalRacers: gameMode === 'time_trial' ? 1 : 4,
   currentTime: 0,
-  bestLapTime: getPersonalBest(personalBests, safeTrackId),
+  bestLapTime: getPersonalBest(personalBests, selectedTrackId),
   lastLapTime: 0,
   totalTime: 0,
-  countdown: gameState === 'countdown' ? 3 : 0,
   speed: 0,
   rpm: 0,
   gear: 1,
@@ -136,7 +77,22 @@ const createRaceReset = (
   isDrivingBackwards: false,
   touchControls: createTouchControls(),
   racers: createRacers(gameMode),
-  personalBests: sanitizePersonalBests(personalBests)
+});
+
+const createRaceReset = (state, {
+  gameMode = state.gameMode,
+  gameState = 'countdown',
+  selectedTrackId = state.selectedTrackId,
+} = {}) => {
+  racerTelemetry.reset();
+  const { raceOptions = DEFAULT_RACE_OPTIONS, personalBests } = state;
+  return {
+    ...createRaceFields(gameMode, normalizeTrackId(selectedTrackId), personalBests),
+    gameState,
+    raceSessionId: nextRaceSessionId(state.raceSessionId),
+    maxLaps: LAP_OPTIONS.includes(raceOptions.laps) ? raceOptions.laps : RACE_LAPS,
+    countdown: gameState === 'countdown' ? 3 : 0,
+    personalBests: sanitizePersonalBests(personalBests),
   };
 };
 
@@ -154,64 +110,131 @@ const getLeaderboardPosition = (racers, fallback = 1) => {
   return rank === -1 ? fallback : rank;
 };
 
+const getStandings = (state, racers, finished) => ({
+  racers,
+  position: getLeaderboardPosition(racers, state.position),
+  championship: finished
+    ? finishChampionshipRound(state.championship, racers)
+    : state.championship,
+  ...(finished ? { touchControls: createTouchControls() } : {}),
+});
+
+// An explicit finish includes the active lap without crossing a checkpoint.
+const getFinishResult = (state) => {
+  const accumulatedTime = finiteNonNegativeOr(state.totalTime, 0);
+  const activeLapTime = finiteNonNegativeOr(state.currentTime, 0);
+  const finalTotalTime = addFiniteNonNegative(
+    accumulatedTime,
+    activeLapTime,
+    accumulatedTime
+  );
+  const finalLapTime = activeLapTime > 0 ? activeLapTime : state.lastLapTime;
+  const bestLapTime = activeLapTime > 0
+    && (!Number.isFinite(state.bestLapTime) || state.bestLapTime <= 0 || activeLapTime < state.bestLapTime)
+    ? activeLapTime
+    : finiteNonNegativeOr(state.bestLapTime, 0);
+  const racers = state.racers.map((racer) => racer.id === 'player'
+    ? {
+        ...racer,
+        lap: state.lap,
+        nextCheckpointIndex: state.nextCheckpointIndex,
+        finished: true,
+        totalTime: finalTotalTime,
+        currentTime: activeLapTime
+      }
+    : racer);
+  const personalBests = updatePersonalBest(
+    state.personalBests,
+    state.selectedTrackId,
+    finalLapTime
+  );
+  return {
+    gameState: 'finished',
+    totalTime: finalTotalTime,
+    lastLapTime: finalLapTime,
+    bestLapTime,
+    personalBests,
+    ...getStandings(state, racers, true),
+  };
+};
+
+const getCheckpointResult = (state, nextState, index, ghostSamples) => {
+  const finished = nextState.gameState === 'finished';
+  const accumulatedTime = finiteNonNegativeOr(nextState.totalTime, 0);
+  const absoluteCheckpointTime = finished
+    ? accumulatedTime
+    : addFiniteNonNegative(
+        accumulatedTime,
+        finiteNonNegativeOr(nextState.currentTime, 0),
+        accumulatedTime
+      );
+  const racers = state.racers.map((racer) => racer.id === 'player'
+    ? {
+        ...racer,
+        lap: nextState.lap,
+        nextCheckpointIndex: nextState.nextCheckpointIndex,
+        lastCheckpointTime: absoluteCheckpointTime,
+        finished,
+        totalTime: finiteNonNegativeOr(nextState.totalTime, racer.totalTime),
+        currentTime: finiteNonNegativeOr(nextState.currentTime, racer.currentTime)
+      }
+    : racer);
+  const sectorUpdate = recordSector(state, index);
+  const lapCompleted = index === 0;
+  const { lastLapTime } = nextState;
+  const { lastLapSplits } = sectorUpdate;
+  const personalBests = lapCompleted
+    ? updatePersonalBest(state.personalBests, state.selectedTrackId, lastLapTime)
+    : state.personalBests;
+  const newRecord = lapCompleted && lastLapTime > 0
+    && (!state.bestLapTime || lastLapTime < state.bestLapTime)
+    && lastLapSplits?.length === 3
+    && [0, 1, 2].every(i => lastLapSplits[i] > (lastLapSplits[i - 1] ?? 0));
+  const lapRecords = newRecord
+    ? {
+        ...state.lapRecords,
+        [state.selectedTrackId]: { time: lastLapTime, splits: lastLapSplits, samples: ghostSamples },
+      }
+    : state.lapRecords;
+
+  return {
+    ...nextState,
+    ...sectorUpdate,
+    lapRecords,
+    personalBests,
+    ...getStandings(state, racers, finished),
+  };
+};
+
+const saveRaceRecords = (state, { personalBests, lapRecords = state.lapRecords }) => {
+  if (lapRecords !== state.lapRecords) saveLapRecords(lapRecords);
+  if (personalBests !== state.personalBests) savePersonalBests(personalBests);
+};
+
 const initialPersonalBests = loadPersonalBests();
 
 export const useGameStore = create((set) => ({
+  // The initial menu has no previous session. Apply the selected laps at race start.
+  ...createRaceFields('single', DEFAULT_TRACK_ID, initialPersonalBests),
   gameState: 'menu', // 'menu', 'countdown', 'playing', 'paused', 'finished'
-  gameMode: 'single', // 'single', 'time_trial'
-  selectedTrackId: DEFAULT_TRACK_ID,
   raceSessionId: 0,
-  
-  // Settings
-  settings: {
-    audio: 50,
-  },
-  updateSettings: (newSettings) => set((state) => {
-    const candidate = newSettings && typeof newSettings === 'object' ? newSettings : {};
-    const updated = { ...state.settings };
-    if (Object.prototype.hasOwnProperty.call(candidate, 'audio')) {
-      const audio = Number(candidate.audio);
-      updated.audio = Number.isFinite(audio)
-        ? Math.max(0, Math.min(100, audio))
-        : state.settings.audio;
-    }
-    return { settings: updated };
-  }),
-  
-  // Race state
-  currentSplits: [],
-  lastLapSplits: [],
-  lastSector: 0,
-  sectorTime: 0,
-  sectorDelta: null,
-  lap: 1,
   maxLaps: RACE_LAPS,
-  position: 1,
-  totalRacers: 4,
-  
-  // Times
-  currentTime: 0,
-  bestLapTime: getPersonalBest(initialPersonalBests, DEFAULT_TRACK_ID),
-  lastLapTime: 0,
-  totalTime: 0,
   countdown: 3,
-  
-  // Telemetry (for HUD)
-  speed: 0,
-  rpm: 0,
-  gear: 1,
-  
-  // Checkpoints
-  totalCheckpoints: 10,
-  nextCheckpointIndex: 1,
+  ...loadPreferences(),
+  personalBests: initialPersonalBests,
+  lapRecords: loadLapRecords(),
 
-  // Driving backwards state
-  isDrivingBackwards: false,
+  updateSettings: (settings) => set((state) => savePreferences(state, {
+    settings: normalizeSettings({
+      audio: typeof settings?.audio === 'string' ? Number(settings.audio) : settings?.audio,
+      graphics: settings?.graphics,
+    }, state.settings),
+  })),
+
   setDrivingBackwards: (isBackwards) => set({ isDrivingBackwards: isBackwards === true }),
 
   // Touch input is kept separate from drei's keyboard state. The car combines
   // the sources at read time so releasing one device cannot cancel another.
-  touchControls: createTouchControls(),
   setTouchControl: (name, pressed) => set((state) => {
     if (!TOUCH_CONTROL_NAME_SET.has(name)) return state;
     const nextPressed = pressed === true;
@@ -230,17 +253,12 @@ export const useGameStore = create((set) => ({
       : state
   )),
 
-  // Racers
-  racers: createRacers(),
-  personalBests: initialPersonalBests,
-  lapRecords: loadLapRecords(),
-  
   championship: null,
   startChampionship: () => set((state) => {
     if (state.gameState !== 'menu') return state;
     const trackIds = TRACK_PRESETS.map(track => track.id);
     return {
-      ...createRaceReset('single', 'countdown', state.raceSessionId, trackIds[0], state.personalBests, state.raceOptions),
+      ...createRaceReset(state, { gameMode: 'single', selectedTrackId: trackIds[0] }),
       championship: { round: 0, trackIds, results: [] },
     };
   }),
@@ -250,53 +268,32 @@ export const useGameStore = create((set) => ({
       || cup.round + 1 >= cup.trackIds.length) return state;
     const round = cup.round + 1;
     return {
-      ...createRaceReset('single', 'countdown', state.raceSessionId, cup.trackIds[round], state.personalBests, state.raceOptions),
+      ...createRaceReset(state, { gameMode: 'single', selectedTrackId: cup.trackIds[round] }),
       championship: { ...cup, round },
     };
   }),
-  ghostEnabled: true,
-  setGhostEnabled: (enabled) => set({ ghostEnabled: enabled === true }),
-  raceOptions: { ...DEFAULT_RACE_OPTIONS },
+  setGhostEnabled: (enabled) => set((state) => savePreferences(state, { ghostEnabled: enabled === true })),
   updateRaceOptions: (options) => set((state) => {
     if (state.gameState !== 'menu' || !options) return state;
-    return { raceOptions: {
-      laps: LAP_OPTIONS.includes(options.laps) ? options.laps : state.raceOptions.laps,
-      difficulty: Object.hasOwn(AI_DIFFICULTIES, options.difficulty)
-        ? options.difficulty : state.raceOptions.difficulty,
-    } };
+    return savePreferences(state, { raceOptions: normalizeRaceOptions(options, state.raceOptions) });
   }),
   // Actions
   startGame: (mode = 'single') => set((state) => {
     if (state.gameState !== 'menu') return state;
     const safeMode = mode === 'time_trial' ? 'time_trial' : 'single';
-    return { championship: null, ...createRaceReset(
-      safeMode,
-      'countdown',
-      state.raceSessionId,
-      state.selectedTrackId,
-      state.personalBests,
-      state.raceOptions
-    ) };
+    return { championship: null, ...createRaceReset(state, { gameMode: safeMode }) };
   }),
   restartRace: () => set((state) => ({
-    championship: state.championship ? { ...state.championship,
-      results: state.championship.results.slice(0, state.championship.round) } : null,
-    ...createRaceReset(
-    state.gameMode,
-    'countdown',
-    state.raceSessionId,
-    state.selectedTrackId,
-    state.personalBests,
-    state.raceOptions
-  ) })),
-  returnToMenu: () => set((state) => ({ championship: null, ...createRaceReset(
-    state.gameMode,
-    'menu',
-    state.raceSessionId,
-    state.selectedTrackId,
-    state.personalBests,
-    state.raceOptions
-  ) })),
+    championship: state.championship ? {
+      ...state.championship,
+      results: state.championship.results.slice(0, state.championship.round),
+    } : null,
+    ...createRaceReset(state),
+  })),
+  returnToMenu: () => set((state) => ({
+    championship: null,
+    ...createRaceReset(state, { gameState: 'menu' }),
+  })),
   selectTrack: (trackId) => set((state) => {
     if (state.gameState !== 'menu') return state;
     const selectedTrackId = normalizeTrackId(trackId);
@@ -321,108 +318,26 @@ export const useGameStore = create((set) => ({
   )),
   finishGame: () => set((state) => {
     if (state.gameState !== 'playing') return state;
-    const accumulatedTime = finiteNonNegativeOr(state.totalTime, 0);
-    const activeLapTime = finiteNonNegativeOr(state.currentTime, 0);
-    const finalTotalTime = addFiniteNonNegative(
-      accumulatedTime,
-      activeLapTime,
-      accumulatedTime
-    );
-    const finalLapTime = activeLapTime > 0 ? activeLapTime : state.lastLapTime;
-    const bestLapTime = activeLapTime > 0
-      && (!Number.isFinite(state.bestLapTime) || state.bestLapTime <= 0 || activeLapTime < state.bestLapTime)
-      ? activeLapTime
-      : finiteNonNegativeOr(state.bestLapTime, 0);
-    const racers = state.racers.map((racer) => racer.id === 'player'
-      ? {
-          ...racer,
-          lap: state.lap,
-          nextCheckpointIndex: state.nextCheckpointIndex,
-          finished: true,
-          totalTime: finalTotalTime,
-          currentTime: activeLapTime
-        }
-      : racer);
-    const personalBests = updatePersonalBest(
-      state.personalBests,
-      state.selectedTrackId,
-      finalLapTime
-    );
-    if (personalBests !== state.personalBests) savePersonalBests(personalBests);
-    return {
-      gameState: 'finished',
-      championship: finishChampionshipRound(state.championship, racers),
-      totalTime: finalTotalTime,
-      lastLapTime: finalLapTime,
-      bestLapTime,
-      personalBests,
-      racers,
-      touchControls: createTouchControls(),
-      position: getLeaderboardPosition(racers, state.position)
-    };
+    const result = getFinishResult(state);
+    saveRaceRecords(state, result);
+    return result;
   }),
-  
+
   passCheckpoint: (index) => set((state) => {
     if (state.gameState !== 'playing') return state;
-
     const nextState = handleCheckpointPass(state, index);
     if (nextState === state) return state;
 
-    const accumulatedTime = finiteNonNegativeOr(nextState.totalTime, 0);
-    const absoluteCheckpointTime = nextState.gameState === 'finished'
-      ? accumulatedTime
-      : addFiniteNonNegative(
-          accumulatedTime,
-          finiteNonNegativeOr(nextState.currentTime, 0),
-          accumulatedTime
-        );
-    const racers = state.racers.map((racer) => racer.id === 'player'
-      ? {
-          ...racer,
-          lap: nextState.lap,
-          nextCheckpointIndex: nextState.nextCheckpointIndex,
-          lastCheckpointTime: absoluteCheckpointTime,
-          finished: nextState.gameState === 'finished',
-          totalTime: finiteNonNegativeOr(nextState.totalTime, racer.totalTime),
-          currentTime: finiteNonNegativeOr(nextState.currentTime, racer.currentTime)
-        }
-      : racer);
-    const sectorUpdate = recordSector(state, index);
-    const lapCompleted = index === 0;
-    const ghostSamples = lapCompleted ? ghostRecorder.complete(state.raceSessionId, nextState.lastLapTime) : null;
-    const lapRecords = lapCompleted && nextState.lastLapTime > 0
-      && (!state.bestLapTime || nextState.lastLapTime < state.bestLapTime)
-      && sectorUpdate.lastLapSplits?.length === 3
-      && [0, 1, 2].every(i => sectorUpdate.lastLapSplits[i] > (sectorUpdate.lastLapSplits[i - 1] ?? 0))
-      ? { ...state.lapRecords, [state.selectedTrackId]: {
-          time: nextState.lastLapTime, splits: sectorUpdate.lastLapSplits, samples: ghostSamples
-        } }
-      : state.lapRecords;
-    if (lapRecords !== state.lapRecords) saveLapRecords(lapRecords);
-    const personalBests = lapCompleted
-      ? updatePersonalBest(
-          state.personalBests,
-          state.selectedTrackId,
-          nextState.lastLapTime
-        )
-      : state.personalBests;
-    if (personalBests !== state.personalBests) savePersonalBests(personalBests);
-
-    return {
-      ...nextState,
-      ...sectorUpdate,
-      championship: nextState.gameState === 'finished'
-        ? finishChampionshipRound(state.championship, racers) : state.championship,
-      lapRecords,
-      racers,
-      personalBests,
-      ...(nextState.gameState === 'finished'
-        ? { touchControls: createTouchControls() }
-        : {}),
-      position: getLeaderboardPosition(racers, state.position)
-    };
+    // Complete every accepted lap so the recorder starts the next one at time zero,
+    // even if this lap did not beat the current record.
+    const ghostSamples = index === 0
+      ? ghostRecorder.complete(state.raceSessionId, nextState.lastLapTime)
+      : null;
+    const result = getCheckpointResult(state, nextState, index, ghostSamples);
+    saveRaceRecords(state, result);
+    return result;
   }),
-  
+
   updateRacerProgress: (
     id,
     lap,

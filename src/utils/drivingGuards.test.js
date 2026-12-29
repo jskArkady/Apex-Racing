@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   createWrongWayState,
+  getRecoveryTarget,
   isClearlyBelowTrack,
   isReverseCheckpointCrossing,
   PLAYER_TRANSLATION_REASON,
@@ -9,6 +10,23 @@ import {
 } from './drivingGuards'
 
 describe('driving guards', () => {
+  it.each([
+    // lap, last pass time, target, count, normalized target, grid, progress
+    [1, 0, 1, 10, 1, true, 0.997],
+    [1, 9, 1, 10, 1, false, 0],
+    [2, 0, 1, 10, 1, false, 0],
+    [1, 80, 0, 10, 0, false, 0.9],
+    [2, 80, 3.5, 8, 3, false, 0.25],
+    [2, 80, 17, 8, 7, false, 0.75],
+    [2, 80, -1, 8, 0, false, 0.875],
+    [2, 80, NaN, 0.5, 0, false, 0.9],
+  ])('resolves recovery on lap %i at time %i targeting %s of %s',
+    (lap, lastCheckpointTime, nextCheckpointIndex, totalCheckpoints, next, useStartGrid, progress) => {
+      expect(getRecoveryTarget({
+        lap, lastCheckpointTime, nextCheckpointIndex, totalCheckpoints, startProgress: 0.997,
+      })).toEqual({ nextCheckpointIndex: next, useStartGrid, progress })
+    })
+
   it('allows only session initialization and explicit manual recovery to translate the player', () => {
     const body = { setTranslation: vi.fn() }
     const pose = { x: 1, y: 2, z: 3 }

@@ -1,37 +1,8 @@
-import { useEffect, useMemo } from 'react'
 import * as THREE from 'three'
-import apexSkyPanoramaUrl from '../assets/textures/apex-night-sky-panorama-1024.webp'
-import harbourSkyPanoramaUrl from '../assets/textures/harbour-day-sky-panorama-1024.webp'
-import templeSkyPanoramaUrl from '../assets/textures/temple-day-sky-panorama-1024.webp'
+import { useSkyPanorama, SKY_DOME_THETA_LENGTH } from './skyPanorama'
 
-import silverstoneSkyPanoramaUrl from '../assets/textures/silverstone-day-sky-panorama-1024.webp'
-
-const SKY_PANORAMA_BY_VENUE = Object.freeze({
-  silverstone: silverstoneSkyPanoramaUrl,
-  apex: apexSkyPanoramaUrl,
-  harbour: harbourSkyPanoramaUrl,
-  temple: templeSkyPanoramaUrl,
-})
-
-export default function SkyBackdrop({ track }) {
-  const venue = track?.venue ?? 'apex'
-  const panoramaUrl = SKY_PANORAMA_BY_VENUE[venue] ?? SKY_PANORAMA_BY_VENUE.apex
-  const texture = useMemo(() => {
-    const panorama = new THREE.TextureLoader().load(panoramaUrl)
-    panorama.name = `generated-${venue}-sky-panorama`
-    panorama.colorSpace = THREE.SRGBColorSpace
-    panorama.wrapS = THREE.RepeatWrapping
-    panorama.wrapT = THREE.ClampToEdgeWrapping
-    panorama.minFilter = THREE.LinearMipmapLinearFilter
-    panorama.magFilter = THREE.LinearFilter
-    panorama.generateMipmaps = true
-    panorama.anisotropy = 2
-    return panorama
-  }, [panoramaUrl, venue])
-
-  useEffect(() => () => {
-    texture.dispose()
-  }, [texture])
+export default function SkyBackdrop({ track, panorama }) {
+  const texture = useSkyPanorama(track?.venue ?? 'apex', panorama)
 
   return (
     <mesh
@@ -40,7 +11,7 @@ export default function SkyBackdrop({ track }) {
       renderOrder={-1000}
       frustumCulled={false}
     >
-      <sphereGeometry args={[1300, 40, 14, 0, Math.PI * 2, 0, Math.PI / 2 + 0.12]} />
+      <sphereGeometry args={[1300, 40, 14, 0, Math.PI * 2, 0, SKY_DOME_THETA_LENGTH]} />
       <meshBasicMaterial
         map={texture}
         side={THREE.BackSide}

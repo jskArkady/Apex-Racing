@@ -115,6 +115,20 @@ describe('race interface', () => {
     expect(previewMax.y).toBeCloseTo(62.5)
   })
 
+  it('centres tall circuits and constrains only live minimap coordinates', () => {
+    const bounds = { minX: -25, minZ: -100, width: 50, depth: 200 }
+    const corner = { x: bounds.minX, z: bounds.minZ }
+    expect(projectWorldToMinimap(corner, bounds)).toEqual({ left: 39.25, top: 7 })
+    const preview = projectPreviewPoint(corner, bounds)
+    expect(preview.x).toBeCloseTo(52.75)
+    expect(preview.y).toBeCloseTo(7)
+
+    const outside = { x: -1000, z: 1000 }
+    expect(projectWorldToMinimap(outside, bounds)).toEqual({ left: 0, top: 100 })
+    expect(projectWorldToMinimap({ x: NaN, z: Infinity }, bounds)).toEqual({ left: 50, top: 50 })
+    expect(projectPreviewPoint(outside, bounds).x).toBeLessThan(0)
+  })
+
   it('keeps every circuit and menu landmark inside the wide preview canvas', () => {
     for (const track of TRACK_PRESETS) {
       const preview = createTrackPreview(track)
@@ -160,10 +174,14 @@ describe('race interface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
 
     fireEvent.change(screen.getByRole('slider', { name: /Audio/i }), { target: { value: '65' } })
-    act(() => useGameStore.getState().updateSettings({ graphics: 'low' }))
-
-    expect(screen.queryByRole('combobox', { name: 'Graphics' })).not.toBeInTheDocument()
-    expect(useGameStore.getState().settings).toEqual({ audio: 65 })
+    const graphics = screen.getByRole('combobox', { name: 'Graphics' })
+    expect(graphics).toHaveValue('high')
+    fireEvent.change(graphics, { target: { value: 'low' } })
+    expect(useGameStore.getState().settings).toEqual({ audio: 65, graphics: 'low' })
+    expect(screen.getByRole('region', { name: 'Controls' })).toHaveTextContent('Recover car')
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }))
+    expect(screen.getByRole('button', { name: 'Settings' })).toHaveFocus()
+    expect(screen.getByRole('radiogroup', { name: 'Choose circuit' })).toBeInTheDocument()
   })
 
   it('uses responsive decorative art for every circuit and restores fallback on load failure', () => {
@@ -213,7 +231,7 @@ describe('race interface', () => {
     expect(view.container.querySelector('main')).not.toHaveAttribute('data-menu-hero')
   })
 
-  it('uses demand rendering for static screens with a fixed high-quality canvas', () => {
+  it('uses demand rendering for static screens and high quality by default', () => {
     const view = render(<App />)
     const canvas = screen.getByTestId('r3f-canvas')
     expect(canvas).toHaveAttribute('data-frameloop', 'demand')

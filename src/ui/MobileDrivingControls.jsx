@@ -27,6 +27,9 @@ function HoldButton({
   const handleKeyDown = (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return
     event.preventDefault()
+    // Keep Space (including repeats) out of Drei's window-level brake binding.
+    // Keyup can still release a brake held before this button gained focus.
+    event.stopPropagation()
     if (event.repeat || keyboardHeldRef.current) return
     keyboardHeldRef.current = true
     suppressAssistiveClickUntilRef.current = Date.now() + 250

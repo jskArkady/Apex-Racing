@@ -3,6 +3,16 @@ import { TRACK_PRESETS } from '../utils/trackData'
 import { calculateShadowRigPose, SHADOW_SETTINGS } from './RaceLighting'
 
 describe('RaceLighting shadow rig', () => {
+  it('aligns a reduced map to its own texels and stays finite without shadows', () => {
+    const focus = { x: 0.1, z: -0.1 }
+    const light = [0, 30, 0]
+    expect(calculateShadowRigPose(focus, light, focus, {}, 768)).toMatchObject({
+      targetX: 0.1875, targetZ: -0.1875,
+    })
+    const pose = calculateShadowRigPose(focus, light, focus, {}, 0)
+    expect(Object.values(pose).every(Number.isFinite)).toBe(true)
+  })
+
   it('snaps the focus to shadow texels while preserving the sun vector', () => {
     const preset = SHADOW_SETTINGS
     const result = calculateShadowRigPose(

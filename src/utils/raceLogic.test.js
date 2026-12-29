@@ -235,6 +235,18 @@ describe('raceLogic helper functions', () => {
       expect(sorted[1].id).toBe('racerA');
     });
 
+    it('keeps equal-time finishers tied regardless of their lap, score or ID', () => {
+      const first = { id: 'z', finished: true, lap: 1, totalTime: 60, score: 100 };
+      const second = { id: 'a', status: 'finished', lap: 2, time: 60, score: 200 };
+      const racing = { id: 'player', lap: 3, score: 300 };
+      for (const sort of [sortRacers, sortRacersWithCheckpoints]) {
+        const sorted = sort([null, racing, first, second]);
+        expect(sorted).toEqual([first, second, racing, null]);
+        expect(getRacerRank(sorted, 'a')).toBe(1);
+        expect(getRacerRank(sorted, 'player')).toBe(3);
+      }
+    });
+
     it('sortRacersWithCheckpoints should sort by lap, checkpoint index, and time (tie-breaking)', () => {
       const checkpointRacers = [
         { id: 'racerA', lap: 2, checkpointIndex: 3, lastCheckpointTime: 40 },

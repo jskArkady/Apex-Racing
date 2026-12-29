@@ -5,10 +5,11 @@ import { formatTime } from '../utils/formatTime'
 import { START_FINISH_PROGRESS, getTrackPreset, trackBounds } from '../utils/trackData'
 import { formatDelta } from '../utils/lapRecords'
 import MobileDrivingControls from './MobileDrivingControls'
+import { fitTrackBounds } from './trackProjection'
 
 const safeNumber = (value, fallback = 0) => Number.isFinite(value) ? value : fallback
 const MINIMAP_PADDING = 7
-const MINIMAP_SPAN = 100 - MINIMAP_PADDING * 2
+const MINIMAP_SIZE = 100
 const MINIMAP_TRACK_SAMPLES = 120
 
 const clampPercent = value => Math.max(0, Math.min(100, value))
@@ -20,19 +21,11 @@ export function getSpeedEffectIntensity(speed) {
 }
 
 export function projectWorldToMinimap(point, bounds = trackBounds) {
-  const scale = MINIMAP_SPAN / Math.max(bounds.width, bounds.depth)
-  const horizontalInset = (MINIMAP_SPAN - bounds.width * scale) / 2
-  const verticalInset = (MINIMAP_SPAN - bounds.depth * scale) / 2
-  const rawLeft = MINIMAP_PADDING
-    + horizontalInset
-    + (safeNumber(point.x) - bounds.minX) * scale
-  const rawTop = MINIMAP_PADDING
-    + verticalInset
-    + (safeNumber(point.z) - bounds.minZ) * scale
+  const { scale, left, top } = fitTrackBounds(bounds, MINIMAP_SIZE, MINIMAP_SIZE, MINIMAP_PADDING)
 
   return {
-    left: clampPercent(rawLeft),
-    top: clampPercent(rawTop)
+    left: clampPercent(left + (safeNumber(point.x) - bounds.minX) * scale),
+    top: clampPercent(top + (safeNumber(point.z) - bounds.minZ) * scale),
   }
 }
 
@@ -82,6 +75,7 @@ export default function HUD() {
       speed: state.speed,
       gear: state.gear,
       rpm: state.rpm,
+      lap: state.lap,
       currentTime: state.currentTime
     }
   })
@@ -124,6 +118,7 @@ export default function HUD() {
         speed: state.speed,
         gear: state.gear,
         rpm: state.rpm,
+        lap: state.lap,
         currentTime: state.currentTime
       })
     }, 1000 / 15)
@@ -131,7 +126,9 @@ export default function HUD() {
     return () => window.clearInterval(interval)
   }, [gameState])
 
-  const { dots, speed, gear, rpm, currentTime } = liveReadout
+  const { dots, speed, gear, rpm } = liveReadout
+  // Completed laps enter totalTime immediately, before the next 15 Hz sample.
+  const currentTime = liveReadout.lap === lap ? liveReadout.currentTime : 0
 
   const safeLap = Math.max(1, safeNumber(lap, 1))
   const safeMaxLaps = Math.max(1, safeNumber(maxLaps, 1))
@@ -188,7 +185,7 @@ export default function HUD() {
         <section className="hud-readout hud-race-position" aria-label="Race position">
           {gameMode === 'single' ? (
             <div>
-              <span className="hud-label">{championship ? `Round ${championship.round + 1}/3 · Position` : 'Position'}</span>
+              <span className="hud-label">{championship ? `Round ${championship.round + 1}/${championship.trackIds.length} · Position` : 'Position'}</span>
               <strong>{safeNumber(position, 1)}<small> / {safeNumber(totalRacers, 1)}</small></strong>
             </div>
           ) : (
@@ -233,7 +230,7 @@ export default function HUD() {
       </header>
 
       <div className="hud-bottom-left minimap" aria-label="Track position map" role="img">
-        <svg className="minimap-track" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+        <svg className="minimap-track" viewBox={`0 0 ${MINIMAP_SIZE} ${MINIMAP_SIZE}`} aria-hidden="true" focusable="false">
           <polyline className="minimap-track-shadow" points={minimapPath} />
           <polyline className="minimap-track-line" points={minimapPath} />
           <circle

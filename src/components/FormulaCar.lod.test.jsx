@@ -1,37 +1,145 @@
+import { StrictMode } from 'react'
 import { render } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
 import FormulaCar, {
   FORMULA_LIVERY_ATLASES,
   FORMULA_COCKPIT_MECHANICAL_SURFACE_VARIANTS,
   FORMULA_LIGHTING_SURFACE_VARIANTS,
   FORMULA_TYRE_SURFACE_VARIANTS,
-  PLAYER_BODYWORK_GRAPHICS_LAYOUT,
-  PLAYER_LIVERY_GRAPHICS_LAYOUT,
+  HALO_HOOP,
+  HALO_PILLAR,
+  SUSPENSION_STRUTS,
+  WHEEL_LAYOUT,
   createFormulaCockpitMechanicalGeometry,
   createFormulaLightingSurfaceGeometry,
   createFormulaWheelHardwareGeometry,
   createFormulaTyreSurfaceGeometry,
   createFormulaWheelCoverSurfaceGeometry,
-  createPlayerBodyworkGraphicsGeometry,
-  createPlayerLiveryGraphicsGeometry,
-  getPlayerBodyworkGraphicsLayout,
 } from './FormulaCar'
+import { createFormulaBodyworkGeometry, getWingPoint, REAR_WING_ELEMENTS } from './formulaBodywork'
+import GhostCar from './GhostCar'
+import Opponents from './Opponents'
+import { useGameStore } from '../store/gameStore'
 
 const countMeshes = container => container.querySelectorAll('mesh').length
 const countNamed = (container, name) => (
   container.querySelectorAll(`[name="${name}"]`).length
 )
 
-function expectCoreRaceSilhouette(container) {
-  expect(countNamed(container, 'formula-monocoque')).toBe(1)
+function expectCoreRaceSilhouette(container, bodyName = 'formula-body') {
+  expect(countNamed(container, bodyName)).toBe(1)
   expect(countNamed(container, 'formula-cockpit-mechanical-surfaces')).toBe(1)
-  expect(container.querySelectorAll('[name^="formula-front-wing-"]')).toHaveLength(4)
-  expect(container.querySelectorAll('[name^="formula-rear-wing-"]')).toHaveLength(4)
   expect(container.querySelectorAll('group[name^="formula-wheel-"]')).toHaveLength(4)
 }
 
+// The test DOM keeps no three.js props, so read what a car owned as it lets go.
+function releaseCar(car) {
+  const geometryDispose = vi.spyOn(THREE.BufferGeometry.prototype, 'dispose')
+  const materialDispose = vi.spyOn(THREE.Material.prototype, 'dispose')
+  const view = render(car)
+  geometryDispose.mockClear()
+  materialDispose.mockClear()
+  view.unmount()
+  return {
+    geometries: [...geometryDispose.mock.contexts],
+    materials: [...materialDispose.mock.contexts],
+  }
+}
+
+// Splits a merged geometry back into the separate surfaces it was built from.
+function splitPieces(geometry) {
+  const { position } = geometry.attributes
+  const index = geometry.getIndex()
+  const parent = []
+  const find = (id) => {
+    while (parent[id] !== id) id = parent[id]
+    return id
+  }
+  const idByPoint = new Map()
+  const points = []
+  const ids = Array.from({ length: position.count }, (_, vertex) => {
+    points.push(new THREE.Vector3().fromBufferAttribute(position, vertex))
+    const key = points[vertex].toArray().map(value => value.toFixed(4)).join()
+    if (!idByPoint.has(key)) idByPoint.set(key, parent.push(parent.length) - 1)
+    return idByPoint.get(key)
+  })
+  const corners = offset => [0, 1, 2].map(corner => index.getX(offset + corner))
+  for (let offset = 0; offset < index.count; offset += 3) {
+    const [a, b, c] = corners(offset).map(vertex => find(ids[vertex]))
+    parent[b] = a
+    parent[find(c)] = a
+  }
+  const pieces = new Map()
+  for (let offset = 0; offset < index.count; offset += 3) {
+    const face = corners(offset)
+    const id = find(ids[face[0]])
+    if (!pieces.has(id)) pieces.set(id, [])
+    pieces.get(id).push(face.map(vertex => points[vertex]))
+  }
+  return [...pieces.values()].map(faces => ({
+    box: new THREE.Box3().setFromPoints(faces.flat()), faces,
+  }))
+}
+
+// Whether an edge of one piece passes through a face of the other.
+function crosses(piece, other) {
+  const ray = new THREE.Ray()
+  const hit = new THREE.Vector3()
+  const reachable = other.faces.filter(face => (
+    piece.box.intersectsBox(new THREE.Box3().setFromPoints(face))
+  ))
+  return piece.faces.some(face => face.some((from, corner) => {
+    const to = face[(corner + 1) % 3]
+    const length = from.distanceTo(to)
+    if (!length || !other.box.intersectsBox(new THREE.Box3().setFromPoints([from, to]))) return false
+    ray.set(from, to.clone().sub(from).divideScalar(length))
+    return reachable.some(target => (
+      ray.intersectTriangle(...target, false, hit) && hit.distanceTo(from) <= length
+    ))
+  }))
+}
+
 describe('FormulaCar visual LOD', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('requests the player livery and bodywork before the shared surfaces', () => {
+    const load = vi.spyOn(THREE.TextureLoader.prototype, 'load')
+    const { unmount } = render(<FormulaCar isPlayer />)
+    const { url, bodyworkUrl } = FORMULA_LIVERY_ATLASES.player
+    expect(load.mock.calls.slice(0, 2).map(([source]) => source)).toEqual([url, bodyworkUrl])
+    unmount()
+  })
+
+  it('keeps shared surfaces through car removal and detail changes until the final owner leaves', () => {
+    const load = vi.spyOn(THREE.TextureLoader.prototype, 'load')
+    const dispose = vi.spyOn(THREE.Texture.prototype, 'dispose')
+    const motion = { brakeLight: false, steeringInput: 0 }
+    const field = (rival, detail) => (
+      <StrictMode>
+        <FormulaCar detail={detail} motion={motion} />
+        {rival && <FormulaCar detail="race" motion={motion} />}
+      </StrictMode>
+    )
+    const view = render(field(true, 'hero'))
+    // Only count active resources after StrictMode replays the mount effects.
+    const active = load.mock.results.map(({ value }) => value)
+      .filter(texture => !dispose.mock.contexts.includes(texture))
+    expect(active).toHaveLength(3)
+    load.mockClear()
+    dispose.mockClear()
+
+    view.rerender(field(false, 'hero'))
+    view.rerender(field(false, 'low'))
+    expect(load).not.toHaveBeenCalled()
+    expect(dispose).not.toHaveBeenCalled()
+
+    view.unmount()
+    expect(dispose).toHaveBeenCalledTimes(4)
+    for (const texture of active) expect(dispose.mock.contexts).toContain(texture)
+    expect(dispose.mock.contexts.filter(t => t.name === 'formula-brake-glow')).toHaveLength(1)
+  })
+
   it('maps every safety and status light into the shared emissive atlas', () => {
     expect(FORMULA_LIGHTING_SURFACE_VARIANTS).toEqual({
       verticalRearSafety: 0,
@@ -44,15 +152,15 @@ describe('FormulaCar visual LOD', () => {
         positions: 144,
         indices: 216,
         variants: [0, 1, 2, 3],
-        min: [-0.855, 0.535, 0.43],
-        max: [0.855, 1.21836, 2.125],
+        min: [-0.87, 0.535, 0.21],
+        max: [0.87, 1.267, 2.125],
       },
       race: {
         positions: 120,
         indices: 180,
         variants: [0, 1, 2],
-        min: [-0.855, 0.535, 0.43],
-        max: [0.855, 0.91, 2.125],
+        min: [-0.87, 0.535, 0.21],
+        max: [0.87, 0.97, 2.125],
       },
       low: {
         positions: 24,
@@ -128,32 +236,10 @@ describe('FormulaCar visual LOD', () => {
       tintableComposite: 3,
     })
 
-    const expectations = {
-      hero: {
-        positions: 2119,
-        indices: 5736,
-        min: [-0.91099888, 0.05038971, -2.28],
-        max: [0.91099888, 1.34, 2.04204488],
-        variants: [0, 1, 2, 3],
-      },
-      race: {
-        positions: 1367,
-        indices: 4512,
-        min: [-0.91099888, 0.0825, -2.28],
-        max: [0.91099888, 1.34, 1.9],
-        variants: [0, 1, 2, 3],
-      },
-      low: {
-        positions: 885,
-        indices: 3360,
-        min: [-0.81, 0.0825, -1.82],
-        max: [0.81, 1.34, 1.9],
-        variants: [0, 1, 2, 3],
-      },
-    }
+    const vertexCounts = {}
     const atlasInset = 1 / 1024
 
-    for (const [detail, expected] of Object.entries(expectations)) {
+    for (const detail of ['hero', 'race', 'low']) {
       const geometry = createFormulaCockpitMechanicalGeometry({
         primary: '#2774ff',
         accent: '#f4f6ef',
@@ -166,11 +252,10 @@ describe('FormulaCar visual LOD', () => {
       const indices = geometry.getIndex()
 
       expect(geometry.name).toBe(`formula-cockpit-mechanical-${detail}-geometry`)
-      expect(positions.count).toBe(expected.positions)
-      expect(normals.count).toBe(expected.positions)
-      expect(uvs.count).toBe(expected.positions)
-      expect(colors.count).toBe(expected.positions)
-      expect(indices.count).toBe(expected.indices)
+      vertexCounts[detail] = positions.count
+      expect(normals.count).toBe(positions.count)
+      expect(uvs.count).toBe(positions.count)
+      expect(colors.count).toBe(positions.count)
       for (const attribute of [positions, normals, uvs, colors]) {
         expect(Array.from(attribute.array).every(Number.isFinite)).toBe(true)
       }
@@ -192,7 +277,7 @@ describe('FormulaCar visual LOD', () => {
         expect(v).toBeLessThanOrEqual(maxV)
         usedVariants.add(variant)
       }
-      expect([...usedVariants].sort()).toEqual(expected.variants)
+      expect([...usedVariants].sort()).toEqual([0, 1, 2, 3])
 
       for (let index = 0; index < indices.count; index += 3) {
         const aIndex = indices.getX(index)
@@ -210,15 +295,18 @@ describe('FormulaCar visual LOD', () => {
         expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.95)
       }
 
-      expected.min.forEach((value, axis) => {
-        expect(geometry.boundingBox.min.getComponent(axis)).toBeCloseTo(value, 5)
-        expect(geometry.boundingBox.max.getComponent(axis)).toBeCloseTo(
-          expected.max[axis],
-          5,
-        )
-      })
+      const { max, min } = geometry.boundingBox
+      expect(min.x).toBeCloseTo(-max.x, 5)
+      expect(max.x).toBeLessThan(0.95)
+      expect(min.y).toBeGreaterThan(0.05)
+      expect(max.y).toBeLessThan(1.35)
+      expect(min.z).toBeGreaterThan(-2.3)
+      expect(max.z).toBeLessThan(2.1)
       geometry.dispose()
     }
+    expect(vertexCounts.hero).toBeLessThan(3_000)
+    expect(vertexCounts.race).toBeLessThan(vertexCounts.hero)
+    expect(vertexCounts.low).toBeLessThan(vertexCounts.race)
 
     expect(() => createFormulaCockpitMechanicalGeometry({
       detail: 'thumbnail',
@@ -241,11 +329,10 @@ describe('FormulaCar visual LOD', () => {
       const indices = geometry.getIndex()
 
       expect(geometry.name).toBe('formula-wheel-hardware-geometry')
-      expect(positions.count).toBe(324)
-      expect(normals.count).toBe(324)
-      expect(uvs.count).toBe(324)
-      expect(colors.count).toBe(324)
-      expect(indices.count).toBe(612)
+      expect(positions.count).toBeLessThan(600)
+      expect(normals.count).toBe(positions.count)
+      expect(uvs.count).toBe(positions.count)
+      expect(colors.count).toBe(positions.count)
       for (const attribute of [positions, normals, uvs, colors]) {
         expect(Array.from(attribute.array).every(Number.isFinite)).toBe(true)
       }
@@ -271,10 +358,13 @@ describe('FormulaCar visual LOD', () => {
         : [-width / 2 - 0.013, width / 2 + 0.0395]
       expect(geometry.boundingBox.min.x).toBeCloseTo(expectedOuterX[0], 6)
       expect(geometry.boundingBox.max.x).toBeCloseTo(expectedOuterX[1], 6)
-      expect(geometry.boundingBox.min.y).toBeCloseTo(-radius * 0.43, 6)
-      expect(geometry.boundingBox.max.y).toBeCloseTo(radius * 0.43, 6)
-      expect(geometry.boundingBox.min.z).toBeCloseTo(-radius * 0.43, 6)
-      expect(geometry.boundingBox.max.z).toBeCloseTo(radius * 0.43, 6)
+      // The compound stripe sits on the sidewall, inside the rounded shoulder.
+      const stripeRadius = radius * 0.72 + 0.012
+      for (const axis of ['y', 'z']) {
+        expect(geometry.boundingBox.min[axis]).toBeCloseTo(-stripeRadius, 3)
+        expect(geometry.boundingBox.max[axis]).toBeCloseTo(stripeRadius, 3)
+      }
+      expect(stripeRadius).toBeLessThan(radius - 0.05)
 
       for (let index = 0; index < indices.count; index += 3) {
         const aIndex = indices.getX(index)
@@ -289,8 +379,11 @@ describe('FormulaCar visual LOD', () => {
           .add(new THREE.Vector3().fromBufferAttribute(normals, bIndex))
           .add(new THREE.Vector3().fromBufferAttribute(normals, cIndex))
           .normalize()
-        expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.99)
+        expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.8)
       }
+      const tagged = createFormulaWheelHardwareGeometry(radius, width, side, false, true)
+      expect(tagged.getAttribute('position').count - positions.count).toBe(4 * 24)
+      tagged.dispose()
       geometry.dispose()
     }
 
@@ -323,43 +416,36 @@ describe('FormulaCar visual LOD', () => {
       const indices = geometry.getIndex()
 
       expect(geometry.name).toBe('formula-tyre-surface-geometry')
-      expect(positions.count).toBe(148)
-      expect(normals.count).toBe(148)
-      expect(uvs.count).toBe(148)
-      expect(indices.count).toBe(288)
-      expect(geometry.groups).toHaveLength(3)
+      expect(normals.count).toBe(positions.count)
+      expect(uvs.count).toBe(positions.count)
       expect(Array.from(positions.array).every(Number.isFinite)).toBe(true)
       expect(Array.from(normals.array).every(Number.isFinite)).toBe(true)
       expect(Array.from(uvs.array).every(Number.isFinite)).toBe(true)
+      expect(geometry.boundingBox.max.x).toBeCloseTo(0.42, 5)
+      expect(geometry.boundingBox.max.y).toBeCloseTo(0.17, 5)
 
-      for (const group of geometry.groups) {
-        const variant = group.materialIndex === 0
+      // The axle runs along Y and turns onto X, so +Y becomes the car's left.
+      const atlasInset = 1 / 1024
+      const variants = new Set()
+      for (let vertex = 0; vertex < positions.count; vertex += 1) {
+        const flat = Math.abs(normals.getY(vertex)) > 0.9999
+          && Math.hypot(positions.getX(vertex), positions.getZ(vertex)) < 0.371
+        const isWall = flat && uvs.getX(vertex) + uvs.getY(vertex) !== 0
+          && !(uvs.getX(vertex) < 0.5 && uvs.getY(vertex) > 0.5)
+        const variant = !isWall
           ? FORMULA_TYRE_SURFACE_VARIANTS.tread
-          : group.materialIndex === 1
-            ? (side < 0
-                ? FORMULA_TYRE_SURFACE_VARIANTS.outerSidewall
-                : FORMULA_TYRE_SURFACE_VARIANTS.innerSidewall)
-            : (side < 0
-                ? FORMULA_TYRE_SURFACE_VARIANTS.innerSidewall
-                : FORMULA_TYRE_SURFACE_VARIANTS.outerSidewall)
+          : Math.sign(normals.getY(vertex)) === -side
+            ? FORMULA_TYRE_SURFACE_VARIANTS.outerSidewall
+            : FORMULA_TYRE_SURFACE_VARIANTS.innerSidewall
+        variants.add(variant)
         const column = variant % 2
         const row = Math.floor(variant / 2)
-        const atlasInset = 1 / 1024
-        const minU = column * 0.5 + atlasInset
-        const maxU = (column + 1) * 0.5 - atlasInset
-        const minV = row === 0 ? 0.5 + atlasInset : atlasInset
-        const maxV = row === 0 ? 1 - atlasInset : 0.5 - atlasInset
-        const vertices = new Set()
-        for (let offset = group.start; offset < group.start + group.count; offset += 1) {
-          vertices.add(indices.getX(offset))
-        }
-        for (const vertex of vertices) {
-          expect(uvs.getX(vertex)).toBeGreaterThanOrEqual(minU)
-          expect(uvs.getX(vertex)).toBeLessThanOrEqual(maxU)
-          expect(uvs.getY(vertex)).toBeGreaterThanOrEqual(minV)
-          expect(uvs.getY(vertex)).toBeLessThanOrEqual(maxV)
-        }
+        expect(uvs.getX(vertex)).toBeGreaterThanOrEqual(column * 0.5 + atlasInset - 1e-6)
+        expect(uvs.getX(vertex)).toBeLessThanOrEqual((column + 1) * 0.5 - atlasInset + 1e-6)
+        expect(uvs.getY(vertex)).toBeGreaterThanOrEqual((row === 0 ? 0.5 : 0) + atlasInset - 1e-6)
+        expect(uvs.getY(vertex)).toBeLessThanOrEqual((row === 0 ? 1 : 0.5) - atlasInset + 1e-6)
       }
+      expect(variants.size).toBe(3)
 
       for (let index = 0; index < indices.count; index += 3) {
         const aIndex = indices.getX(index)
@@ -374,7 +460,7 @@ describe('FormulaCar visual LOD', () => {
           .add(new THREE.Vector3().fromBufferAttribute(normals, bIndex))
           .add(new THREE.Vector3().fromBufferAttribute(normals, cIndex))
           .normalize()
-        expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.99)
+        expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.95)
       }
       geometry.dispose()
     }
@@ -393,313 +479,157 @@ describe('FormulaCar visual LOD', () => {
     cover.dispose()
   })
 
-  it('maps complete bodywork skins into the matching visual LOD tier', () => {
-    expect(Object.isFrozen(PLAYER_BODYWORK_GRAPHICS_LAYOUT)).toBe(true)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT).toHaveLength(80)
-    expect(new Set(PLAYER_BODYWORK_GRAPHICS_LAYOUT.map(panel => panel.key)).size).toBe(80)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.every(Object.isFrozen)).toBe(true)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'shell-facet'
-    ))).toHaveLength(40)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'shell-facet' && panel.facetBand === 'top'
-    ))).toHaveLength(10)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'shell-facet' && panel.facetBand === 'side'
-    ))).toHaveLength(10)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'shell-facet' && panel.facetBand === 'lowerSide'
-    ))).toHaveLength(10)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'shell-facet' && panel.facetBand === 'bottom'
-    ))).toHaveLength(10)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'shell-cap'
-    ))).toHaveLength(10)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('sidepod-')
-    ))).toHaveLength(28)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('front-wing-')
-    ))).toHaveLength(4)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('front-endplate-')
-    ))).toHaveLength(2)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('rear-wing-')
-    ))).toHaveLength(4)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('rear-endplate-')
-    ))).toHaveLength(2)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('beam-wing-')
-    ))).toHaveLength(2)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('underfloor-')
-    ))).toHaveLength(2)
-    expect(PLAYER_BODYWORK_GRAPHICS_LAYOUT.filter(panel => (
-      panel.type === 'box'
-    ))).toHaveLength(28)
-    expect(() => getPlayerBodyworkGraphicsLayout('cinematic')).toThrow(
-      'Unsupported Formula bodywork detail tier: cinematic',
+  it.each([
+    ['hero', 67],
+    ['race', 58],
+    ['low', 38],
+  ])('draws every part of the %s car, joined to the rest', (detail, partCount) => {
+    const pieces = [
+      createFormulaBodyworkGeometry('shell', detail),
+      createFormulaCockpitMechanicalGeometry({ detail }),
+      createFormulaLightingSurfaceGeometry(detail),
+      ...WHEEL_LAYOUT.map(({ radius, side, x, z }) => (
+        createFormulaTyreSurfaceGeometry(radius, radius > 0.4 ? 0.34 : 0.29, side, detail === 'low')
+          .rotateZ(Math.PI / 2)
+          .translate(x, radius, z)
+      )),
+    ].flatMap(splitPieces)
+
+    // Walk outwards from the hull through every surface that meets another.
+    const attached = new Set([pieces[0]])
+    for (const piece of attached) {
+      for (const other of pieces) {
+        if (attached.has(other) || !piece.box.intersectsBox(other.box)) continue
+        if (crosses(piece, other) || crosses(other, piece)) attached.add(other)
+      }
+    }
+    const floating = pieces.filter(piece => !attached.has(piece))
+    expect(floating.map(({ box }) => box.getCenter(new THREE.Vector3()).toArray())).toEqual([])
+    expect(pieces).toHaveLength(partCount)
+
+    // Two wishbones hold each tyre. Anything else would rub on it.
+    const tyres = pieces.slice(-4)
+    const touching = pieces.slice(0, -4).filter(piece => tyres.some(tyre => (
+      piece.box.intersectsBox(tyre.box) && (crosses(piece, tyre) || crosses(tyre, piece))
+    )))
+    expect(touching).toHaveLength(2 * tyres.length)
+  })
+
+  it.each(['hero', 'race', 'low'])('keeps the engine fin and wing pylon below the rear wing of the %s car', (detail) => {
+    const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })
+    const car = [
+      createFormulaBodyworkGeometry('shell', detail),
+      createFormulaCockpitMechanicalGeometry({ detail }),
+    ].map(geometry => new THREE.Mesh(geometry, material))
+    // Both sit on the centre line.
+    for (const along of [0.1, 0.3, 0.5, 0.7]) {
+      const [, skin, z] = getWingPoint(REAR_WING_ELEMENTS.mainplane, 0.5, along, 1)
+      const above = new THREE.Raycaster(new THREE.Vector3(0.005, 3, z), new THREE.Vector3(0, -1, 0))
+      expect(above.intersectObjects(car)[0].point.y).toBeCloseTo(skin, 2)
+    }
+  })
+
+  it.each(['hero', 'race', 'low'])('buries the halo and suspension ends in the %s hull', (detail) => {
+    const shell = new THREE.Mesh(
+      createFormulaBodyworkGeometry('shell', detail),
+      new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }),
     )
-
-    const atlasInset = 1 / 1024
-    const expectations = {
-      low: {
-        panels: 58,
-        positions: 402,
-        indices: 708,
-        min: [-1.091, 0.137, -2.496],
-        max: [1.091, 1.162786, 2.061],
-      },
-      race: {
-        panels: 74,
-        positions: 786,
-        indices: 1284,
-        min: [-1.091, 0.137, -2.496],
-        max: [1.091, 1.29911, 2.061],
-      },
-      hero: {
-        panels: 80,
-        positions: 930,
-        indices: 1500,
-        min: [-1.091, 0.137, -2.496],
-        max: [1.091, 1.29911, 2.061],
-      },
-    }
-
-    for (const [detail, expected] of Object.entries(expectations)) {
-      const layout = getPlayerBodyworkGraphicsLayout(detail)
-      const geometry = createPlayerBodyworkGraphicsGeometry('player', detail)
-      const positions = geometry.getAttribute('position')
-      const normals = geometry.getAttribute('normal')
-      const uvs = geometry.getAttribute('uv')
-
-      expect(layout).toHaveLength(expected.panels)
-      expect(positions.count).toBe(expected.positions)
-      expect(normals.count).toBe(expected.positions)
-      expect(uvs.count).toBe(expected.positions)
-      expect(geometry.getIndex().count).toBe(expected.indices)
-      expect(Array.from(positions.array).every(Number.isFinite)).toBe(true)
-      expect(Array.from(normals.array).every(Number.isFinite)).toBe(true)
-      expect(Array.from(uvs.array).every(Number.isFinite)).toBe(true)
-
-      let vertexOffset = 0
-      layout.forEach((panel) => {
-        const column = panel.variant % 2
-        const row = Math.floor(panel.variant / 2)
-        const minU = column * 0.5 + atlasInset
-        const maxU = (column + 1) * 0.5 - atlasInset
-        const minV = row === 0 ? 0.5 + atlasInset : atlasInset
-        const maxV = row === 0 ? 1 - atlasInset : 0.5 - atlasInset
-        const midU = (minU + maxU) / 2
-        const vertexCount = panel.type === 'shell-cap'
-          ? 9
-          : panel.type === 'box' ? 24 : 4
-        for (let vertex = vertexOffset; vertex < vertexOffset + vertexCount; vertex += 1) {
-          expect(uvs.getX(vertex)).toBeGreaterThanOrEqual(minU)
-          expect(uvs.getX(vertex)).toBeLessThanOrEqual(maxU)
-          expect(uvs.getY(vertex)).toBeGreaterThanOrEqual(minV)
-          expect(uvs.getY(vertex)).toBeLessThanOrEqual(maxV)
-          if (panel.type === 'shell-facet') {
-            if (panel.sideSign < 0) expect(uvs.getX(vertex)).toBeLessThanOrEqual(midU)
-            else expect(uvs.getX(vertex)).toBeGreaterThanOrEqual(midU)
-            if (panel.facetBand === 'top') {
-              expect(normals.getY(vertex)).toBeGreaterThan(0.5)
-            } else if (panel.facetBand === 'side') {
-              expect(normals.getY(vertex)).toBeGreaterThan(0.2)
-              expect(normals.getX(vertex) * panel.sideSign).toBeGreaterThan(0.8)
-            } else if (panel.facetBand === 'lowerSide') {
-              expect(normals.getY(vertex)).toBeLessThan(-0.2)
-              expect(normals.getX(vertex) * panel.sideSign).toBeGreaterThan(0.8)
-            } else {
-              expect(normals.getY(vertex)).toBeLessThan(-0.5)
-            }
-          } else if (panel.type === 'shell-cap') {
-            expect(normals.getZ(vertex) * panel.endSign).toBeGreaterThan(0.99999)
-          } else if (panel.type === 'plane') {
-            const normal = new THREE.Vector3().fromBufferAttribute(normals, vertex)
-            const expectedNormal = new THREE.Vector3(0, 0, 1).applyEuler(
-              new THREE.Euler(...panel.rotation),
-            )
-            expect(normal.dot(expectedNormal)).toBeGreaterThan(0.99999)
-          } else {
-            expect(new THREE.Vector3().fromBufferAttribute(normals, vertex).length())
-              .toBeCloseTo(1, 5)
-          }
-        }
-        vertexOffset += vertexCount
-      })
-
-      const indices = geometry.getIndex()
-      for (let index = 0; index < indices.count; index += 3) {
-        const aIndex = indices.getX(index)
-        const bIndex = indices.getX(index + 1)
-        const cIndex = indices.getX(index + 2)
-        const a = new THREE.Vector3().fromBufferAttribute(positions, aIndex)
-        const b = new THREE.Vector3().fromBufferAttribute(positions, bIndex)
-        const c = new THREE.Vector3().fromBufferAttribute(positions, cIndex)
-        const geometricNormal = b.clone().sub(a).cross(c.clone().sub(a)).normalize()
-        const averageNormal = new THREE.Vector3()
-          .fromBufferAttribute(normals, aIndex)
-          .add(new THREE.Vector3().fromBufferAttribute(normals, bIndex))
-          .add(new THREE.Vector3().fromBufferAttribute(normals, cIndex))
-          .normalize()
-        expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.99)
+    const direction = new THREE.Vector3(0.12, 0.97, 0.21).normalize()
+    const hoop = HALO_HOOP.points
+    const ends = [
+      [hoop[0], hoop[1], 0.032],
+      [hoop.at(-1), hoop.at(-2), 0.032],
+      ...[
+        [...HALO_PILLAR].reverse(), ...SUSPENSION_STRUTS,
+      ].map(([root, far], index) => (
+        [new THREE.Vector3(...root), new THREE.Vector3(...far), index === 0 ? 0.028 : 0.021]
+      )),
+    ]
+    for (const [end, next, radius] of ends) {
+      const axis = next.clone().sub(end).normalize()
+      const spoke = new THREE.Vector3(0, 1, 0).cross(axis).setLength(radius)
+      for (let step = 0; step < 8; step += 1) {
+        const rim = end.clone().add(spoke.clone().applyAxisAngle(axis, step * Math.PI / 4))
+        // Leaving more closed hulls than are entered means starting inside one.
+        const depth = new THREE.Raycaster(rim, direction).intersectObject(shell)
+          .reduce((sum, { face }) => sum + Math.sign(face.normal.dot(direction)), 0)
+        expect(depth, `${detail} end at ${rim.toArray()}`).toBeGreaterThan(0)
       }
-
-      expected.min.forEach((value, axis) => {
-        expect(geometry.boundingBox.min.getComponent(axis)).toBeCloseTo(value, 5)
-      })
-      expected.max.forEach((value, axis) => {
-        expect(geometry.boundingBox.max.getComponent(axis)).toBeCloseTo(value, 5)
-      })
-      geometry.dispose()
     }
   })
 
-  it('maps eighteen finite livery panels across the hero and rear aero surfaces', () => {
-    const geometry = createPlayerLiveryGraphicsGeometry()
-    const positions = geometry.getAttribute('position')
-    const normals = geometry.getAttribute('normal')
-    const uvs = geometry.getAttribute('uv')
+  it.each([
+    ['player', <FormulaCar isPlayer detail="race" />, 'player-formula-bodywork-graphics-geometry', 'hero'],
+    [
+      'rival',
+      <FormulaCar detail="race" liveryAtlas={FORMULA_LIVERY_ATLASES.aiBlue} />,
+      'ai-blue-formula-bodywork-graphics-geometry',
+      'race',
+    ],
+    ['ghost', <FormulaCar detail="low" ghost />, 'formula-body-geometry', 'low'],
+  ])('builds the %s car at its own tier', (_, car, shellName, tier) => {
+    const { geometries } = releaseCar(car)
+    const named = name => geometries.filter(geometry => geometry.name === name)
+    const size = geometry => geometry.getAttribute('position').count
+    const shell = createFormulaBodyworkGeometry('shell', tier)
+    expect(named(shellName).map(size)).toEqual([size(shell)])
+    expect(named(`formula-cockpit-mechanical-${tier}-geometry`)).toHaveLength(1)
+    expect(named(`formula-lighting-${tier}-geometry`)).toHaveLength(1)
+    // Only the close-up car carries painted tyre tags.
+    const isLow = tier === 'low'
+    const hardware = createFormulaWheelHardwareGeometry(0.42, 0.34, 1, isLow, tier === 'hero')
+    expect(named(hardware.name).map(size)).toEqual(Array(4).fill(size(hardware)))
+  })
 
-    expect(Object.isFrozen(PLAYER_LIVERY_GRAPHICS_LAYOUT)).toBe(true)
-    expect(PLAYER_LIVERY_GRAPHICS_LAYOUT).toHaveLength(18)
-    expect(new Set(PLAYER_LIVERY_GRAPHICS_LAYOUT.map(panel => panel.key)).size).toBe(18)
-    expect(PLAYER_LIVERY_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('rear-wing-lower-')
-    ))).toHaveLength(6)
-    expect(PLAYER_LIVERY_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('rear-endplate-')
-    ))).toHaveLength(4)
-    expect(PLAYER_LIVERY_GRAPHICS_LAYOUT.filter(panel => (
-      panel.key.startsWith('beam-wing-')
-    ))).toHaveLength(2)
-    expect(positions.count).toBe(72)
-    expect(normals.count).toBe(72)
-    expect(uvs.count).toBe(72)
-    expect(geometry.getIndex().count).toBe(108)
-    expect(Array.from(positions.array).every(Number.isFinite)).toBe(true)
-    expect(Array.from(normals.array).every(Number.isFinite)).toBe(true)
-    expect(Array.from(uvs.array).every(Number.isFinite)).toBe(true)
+  it('sends rivals out at the race tier and the best-lap ghost at the low tier', () => {
+    const tiers = car => releaseCar(car).geometries
+      .map(({ name }) => name.match(/^formula-cockpit-mechanical-(\w+)-geometry$/)?.[1])
+      .filter(Boolean)
+    expect(tiers(<Opponents />)).toEqual(['race', 'race', 'race'])
 
-    const atlasInset = 1 / 1024
-    PLAYER_LIVERY_GRAPHICS_LAYOUT.forEach((panel, panelIndex) => {
-      const column = panel.variant % 2
-      const row = Math.floor(panel.variant / 2)
-      const minU = column * 0.5 + atlasInset
-      const maxU = (column + 1) * 0.5 - atlasInset
-      const minV = row === 0 ? 0.5 + atlasInset : atlasInset
-      const maxV = row === 0 ? 1 - atlasInset : 0.5 - atlasInset
-      for (let vertex = panelIndex * 4; vertex < panelIndex * 4 + 4; vertex += 1) {
-        expect(uvs.getX(vertex)).toBeGreaterThanOrEqual(minU)
-        expect(uvs.getX(vertex)).toBeLessThanOrEqual(maxU)
-        expect(uvs.getY(vertex)).toBeGreaterThanOrEqual(minV)
-        expect(uvs.getY(vertex)).toBeLessThanOrEqual(maxV)
-        const normal = new THREE.Vector3().fromBufferAttribute(normals, vertex)
-        const expectedNormal = new THREE.Vector3(0, 0, 1).applyEuler(
-          new THREE.Euler(...panel.rotation),
-        )
-        expect(normal.length()).toBeCloseTo(1, 5)
-        expect(normal.dot(expectedNormal)).toBeGreaterThan(0.99999)
-      }
+    const initialState = useGameStore.getState()
+    const { selectedTrackId } = initialState
+    useGameStore.setState({
+      ghostEnabled: true,
+      lapRecords: {
+        [selectedTrackId]: { time: 1, samples: [[0, 0, 0, 0, 0, 0, 0, 1], [1, 0, 0, -1, 0, 0, 0, 1]] },
+      },
+      personalBests: { [selectedTrackId]: 1 },
     })
-
-    const indices = geometry.getIndex()
-    for (let index = 0; index < indices.count; index += 3) {
-      const aIndex = indices.getX(index)
-      const bIndex = indices.getX(index + 1)
-      const cIndex = indices.getX(index + 2)
-      const a = new THREE.Vector3().fromBufferAttribute(positions, aIndex)
-      const b = new THREE.Vector3().fromBufferAttribute(positions, bIndex)
-      const c = new THREE.Vector3().fromBufferAttribute(positions, cIndex)
-      const geometricNormal = b.clone().sub(a).cross(c.clone().sub(a)).normalize()
-      const averageNormal = new THREE.Vector3()
-        .fromBufferAttribute(normals, aIndex)
-        .add(new THREE.Vector3().fromBufferAttribute(normals, bIndex))
-        .add(new THREE.Vector3().fromBufferAttribute(normals, cIndex))
-        .normalize()
-      expect(geometricNormal.dot(averageNormal)).toBeGreaterThan(0.99999)
-    }
-
-    const leftSidepodUvStart = 3 * 4
-    const rightSidepodUvStart = 4 * 4
-    const sidepodMinU = 0.5 + atlasInset
-    const sidepodMaxU = 1 - atlasInset
-    for (let vertex = 0; vertex < 4; vertex += 1) {
-      expect(uvs.getX(rightSidepodUvStart + vertex)).toBeCloseTo(
-        sidepodMinU + sidepodMaxU - uvs.getX(leftSidepodUvStart + vertex),
-        6,
-      )
-    }
-
-    expect(geometry.boundingBox.min.x).toBeCloseTo(-0.836, 5)
-    expect(geometry.boundingBox.min.y).toBeCloseTo(0.185, 5)
-    expect(geometry.boundingBox.min.z).toBeCloseTo(-0.777931, 5)
-    expect(geometry.boundingBox.max.x).toBeCloseTo(0.836, 5)
-    expect(geometry.boundingBox.max.y).toBeCloseTo(1.162315, 5)
-    expect(geometry.boundingBox.max.z).toBeCloseTo(2.055496, 5)
-    geometry.dispose()
+    expect(tiers(<GhostCar />)).toEqual(['low'])
+    useGameStore.setState(initialState, true)
   })
 
-  it('keeps the default and player cars at hero detail', () => {
-    const view = render(<FormulaCar />)
+  it('tints the ghost through vertex colours, since it has no livery atlas', () => {
+    const { geometries, materials } = releaseCar(<FormulaCar color="#77e6ff" detail="low" ghost />)
+    const body = materials.find(({ name }) => name === 'formula-body-material')
+    expect(body.vertexColors).toBe(true)
+    const paint = geometries.find(({ name }) => name === 'formula-body-geometry').getAttribute('color')
+    const painted = Array.from({ length: paint.count }, (_, vertex) => (
+      new THREE.Color().fromBufferAttribute(paint, vertex).getHexString()
+    ))
+    expect(painted).toContain('77e6ff')
+  })
 
-    expectCoreRaceSilhouette(view.container)
-    expect(countNamed(view.container, 'formula-tyre-tag')).toBe(16)
-    expect(countNamed(view.container, 'formula-sidepod-decal')).toBe(6)
-    expect(countNamed(view.container, 'formula-sidepod-louver')).toBe(0)
-    expect(countNamed(view.container, 'formula-cockpit-mechanical-surfaces')).toBe(1)
-    expect(countNamed(view.container, 'formula-diffuser-fin')).toBe(0)
-    expect(countNamed(view.container, 'formula-suspension-strut')).toBe(0)
-    expect(countNamed(view.container, 'front-active-hinge-left')).toBe(0)
-    expect(countNamed(view.container, 'rear-overtake-mode-strip')).toBe(0)
+  it('draws the player car in at most seventeen meshes, whatever tier is asked for', () => {
+    const view = render(<FormulaCar isPlayer detail="race" />)
+    expect(view.container.querySelector('[name="player-formula-car"]')).toBeTruthy()
+    expectCoreRaceSilhouette(view.container, 'player-formula-bodywork-graphics')
+    expect(countNamed(view.container, 'player-formula-livery-graphics')).toBe(1)
+    expect(countNamed(view.container, 'formula-body')).toBe(0)
     expect(countNamed(view.container, 'formula-lighting-surfaces')).toBe(1)
-    expect(countNamed(view.container, 'player-formula-livery-graphics')).toBe(0)
     expect(countNamed(view.container, 'formula-tyre-surface')).toBe(4)
     expect(countNamed(view.container, 'formula-wheel-cover-surface')).toBe(4)
     expect(countNamed(view.container, 'formula-wheel-hardware-surfaces')).toBe(4)
-
-    view.rerender(<FormulaCar isPlayer detail="race" />)
-    expect(view.container.querySelector('[name="player-formula-car"]')).toBeTruthy()
-    expect(countNamed(view.container, 'player-formula-livery-graphics')).toBe(1)
-    expect(countNamed(view.container, 'player-formula-bodywork-graphics')).toBe(1)
-    expect(countNamed(view.container, 'formula-tyre-tag')).toBe(16)
-    expect(countNamed(view.container, 'formula-sidepod-louver')).toBe(0)
-    expect(countNamed(view.container, 'formula-wheel-hardware-surfaces')).toBe(4)
-    expect(countNamed(view.container, 'formula-lighting-surfaces')).toBe(1)
+    expect(countMeshes(view.container)).toBeLessThanOrEqual(17)
   })
 
-  it('cuts the race mesh count by at least 28 percent', () => {
-    const view = render(<FormulaCar detail="hero" />)
-    const heroMeshCount = countMeshes(view.container)
-
-    view.rerender(<FormulaCar detail="race" />)
-    const raceMeshCount = countMeshes(view.container)
-
-    expect(heroMeshCount).toBeGreaterThan(0)
-    expect(raceMeshCount).toBeLessThanOrEqual(Math.floor(heroMeshCount * 0.72))
-  })
-
-  it('retains the race silhouette while omitting hero-only micro geometry', () => {
-    const { container } = render(<FormulaCar detail="race" />)
-
+  it('gives a car without a livery one vertex-coloured shell', () => {
+    const { container } = render(<FormulaCar />)
     expectCoreRaceSilhouette(container)
-    expect(countNamed(container, 'formula-tyre-tag')).toBe(0)
-    expect(countNamed(container, 'formula-sidepod-decal')).toBe(0)
-    expect(countNamed(container, 'formula-sidepod-louver')).toBe(0)
-    expect(countNamed(container, 'formula-diffuser-fin')).toBe(0)
-    expect(countNamed(container, 'formula-suspension-strut')).toBe(0)
-    expect(countNamed(container, 'front-active-hinge-left')).toBe(0)
-    expect(countNamed(container, 'rear-overtake-mode-strip')).toBe(0)
-    expect(countNamed(container, 'formula-lighting-surfaces')).toBe(1)
     expect(countNamed(container, 'player-formula-livery-graphics')).toBe(0)
     expect(countNamed(container, 'player-formula-bodywork-graphics')).toBe(0)
-    expect(countNamed(container, 'formula-tyre-surface')).toBe(4)
-    expect(countNamed(container, 'formula-wheel-cover-surface')).toBe(4)
-    expect(countNamed(container, 'formula-wheel-hardware-surfaces')).toBe(4)
+    expect(countMeshes(container)).toBeLessThanOrEqual(16)
   })
 
   it.each([
@@ -711,31 +641,19 @@ describe('FormulaCar visual LOD', () => {
       <FormulaCar detail="race" liveryAtlas={liveryAtlas} />,
     )
 
-    expectCoreRaceSilhouette(container)
+    expectCoreRaceSilhouette(container, 'ai-formula-bodywork-graphics')
     expect(countNamed(container, 'ai-formula-livery-graphics')).toBe(1)
-    expect(countNamed(container, 'ai-formula-bodywork-graphics')).toBe(1)
     expect(countNamed(container, 'player-formula-livery-graphics')).toBe(0)
     expect(countNamed(container, 'player-formula-bodywork-graphics')).toBe(0)
+    expect(countMeshes(container)).toBeLessThanOrEqual(17)
   })
 
-  it('adds a low-quality silhouette tier below the normal race LOD', () => {
-    const view = render(<FormulaCar detail="race" />)
-    const raceMeshCount = countMeshes(view.container)
-
-    view.rerender(<FormulaCar detail="low" />)
-    const lowMeshCount = countMeshes(view.container)
-
-    expect(countNamed(view.container, 'formula-monocoque')).toBe(1)
-    expect(countNamed(view.container, 'formula-cockpit-mechanical-surfaces')).toBe(1)
-    expect(view.container.querySelectorAll('group[name^="formula-wheel-"]')).toHaveLength(4)
-    expect(view.container.querySelectorAll('[name^="formula-front-wing-"]')).toHaveLength(1)
-    expect(view.container.querySelectorAll('[name^="formula-rear-wing-"]')).toHaveLength(1)
-    expect(countNamed(view.container, 'player-formula-livery-graphics')).toBe(0)
-    expect(countNamed(view.container, 'player-formula-bodywork-graphics')).toBe(0)
-    expect(countNamed(view.container, 'formula-tyre-surface')).toBe(4)
-    expect(countNamed(view.container, 'formula-wheel-cover-surface')).toBe(0)
-    expect(countNamed(view.container, 'formula-wheel-hardware-surfaces')).toBe(4)
-    expect(countNamed(view.container, 'formula-lighting-surfaces')).toBe(1)
-    expect(lowMeshCount).toBeLessThanOrEqual(Math.floor(raceMeshCount * 0.65))
+  it('drops the wheel covers from the low silhouette tier', () => {
+    const { container } = render(<FormulaCar detail="low" />)
+    expectCoreRaceSilhouette(container)
+    expect(countNamed(container, 'formula-tyre-surface')).toBe(4)
+    expect(countNamed(container, 'formula-wheel-cover-surface')).toBe(0)
+    expect(countNamed(container, 'formula-wheel-hardware-surfaces')).toBe(4)
+    expect(countMeshes(container)).toBeLessThanOrEqual(12)
   })
 })

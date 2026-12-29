@@ -342,3 +342,28 @@ asset hashes, test coverage and browser results. No blocking issue remained.
 Raw local results: `/tmp/racing-silverstone-verify-final.log`,
 `/tmp/racing-silverstone-browser-final.log`, `/tmp/racing-smoke-metrics.json`,
 `/tmp/racing-lap-metrics.json` and `/tmp/racing-race-metrics.json`.
+
+## Graphics presets and driving controls — 2026-12-27
+
+Apex Grand Prix ran five times per preset in Chromium 159.0.8154.58
+with SwiftShader at 1280×720, 40 ms latency, 10 Mbps and a cold HTTP
+cache. All 15 starts displayed the full countdown and accepted throttle.
+The table shows medians for each preset. The frame column uses each run’s
+median interval over the first two seconds of movement.
+
+| Preset | Click to countdown | Click to movement | Deferred images | Frame interval |
+| --- | ---: | ---: | ---: | ---: |
+| Low | 2.88 s | 6.63 s | 4,627,724 bytes | 283.3 ms |
+| Medium | 4.05 s | 9.25 s | 5,355,052 bytes | 616.6 ms |
+| High | 4.41 s | 9.50 s | 5,355,052 bytes | 600.0 ms |
+
+Low skipped rival livery textures. Medium and High used the same pixel ratio
+on this display. Only 4–8 frame intervals were observed per run on this
+software renderer, so the small difference between Medium and High is
+inconclusive. Physical mobile GPU performance remains unmeasured.
+
+The 390×844 smoke checks covered Apex and Silverstone touch driving,
+download recovery, preference persistence, keyboard focus loss, Space on
+the accelerator and WebGL context loss and restoration. Menu and settings
+layouts were checked at 320, 390, 844 and 1280 px. Full browser laps were
+outside this check.

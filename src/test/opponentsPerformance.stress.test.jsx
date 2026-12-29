@@ -1,11 +1,34 @@
 import React from 'react';
 import { render, act } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import fs from 'fs';
-import path from 'path';
+import Opponents from '../components/Opponents';
+import { getTrackPreset } from '../utils/trackData';
+import * as dynamics from '../utils/vehicleDynamics';
 import App from '../App';
 import { useGameStore } from '../store/gameStore';
 import { activeBodies, triggerFrames } from './setup';
+
+// Count constructions made by game code, including any helper it calls.
+// Three's internal curve sampling uses its own classes.
+const allocations = vi.hoisted(() => ({ vectors: 0, rotations: 0 }));
+vi.mock('three', async importOriginal => {
+  const three = await importOriginal();
+  return {
+    ...three,
+    Vector3: class extends three.Vector3 {
+      constructor(...args) {
+        super(...args);
+        allocations.vectors++;
+      }
+    },
+    Quaternion: class extends three.Quaternion {
+      constructor(...args) {
+        super(...args);
+        allocations.rotations++;
+      }
+    },
+  };
+});
 
 function getAIBodies() {
   return Array.from(activeBodies).filter(b => b.name?.startsWith('ai_'));
@@ -25,6 +48,7 @@ describe('AI Opponent Performance and Behavior Stress Tests', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -77,39 +101,37 @@ describe('AI Opponent Performance and Behavior Stress Tests', () => {
     });
   });
 
-  describe('2. Allocation Analysis (Avoidance of GC Stutter)', () => {
-    it('should not contain high-frequency object allocations inside the useFrame loop', () => {
-      // Load the source code of Opponents.jsx
-      const filePath = path.resolve(__dirname, '../components/Opponents.jsx');
-      const source = fs.readFileSync(filePath, 'utf8');
+  it('reuses per-car physics objects through AI planning and fixed physics steps', () => {
+    const track = getTrackPreset();
+    const { unmount } = render(<Opponents track={track} />);
+    const bodies = getAIBodies();
+    expect(bodies).toHaveLength(3);
 
-      // We extract the useFrame body to check for allocations inside the loop
-      const useFrameStart = source.indexOf('useFrame((state, delta) => {');
-      expect(useFrameStart).toBeGreaterThan(-1);
-
-      // Find the matching closing bracket for useFrame
-      let bracketCount = 1;
-      let i = useFrameStart + 'useFrame((state, delta) => {'.length;
-      while (bracketCount > 0 && i < source.length) {
-        if (source[i] === '{') bracketCount++;
-        else if (source[i] === '}') bracketCount--;
-        i++;
+    const points = vi.spyOn(track.curve, 'getPointAt');
+    const tangents = vi.spyOn(track.curve, 'getTangentAt');
+    const actuation = vi.spyOn(dynamics, 'calculateVehicleActuation');
+    const before = { ...allocations };
+    let entryCalls;
+    act(() => {
+      const entries = vi.spyOn(Object, 'entries');
+      try {
+        triggerFrames(1 / 60, 60);
+        entryCalls = entries.mock.calls.length;
+      } finally {
+        entries.mockRestore();
       }
-      const useFrameBody = source.slice(useFrameStart, i);
-
-      // 1. Check for 'new THREE.Quaternion' inside useFrame
-      const hasNewQuaternion = /new\s+THREE\.Quaternion/i.test(useFrameBody);
-      
-      // 2. Check for 'Object.entries' inside useFrame
-      const hasObjectEntries = /Object\.entries/i.test(useFrameBody);
-
-      // 3. Check for un-targeted curve point/tangent getters (allocates new Vector3)
-      // e.g. trackCurve.getPointAt(lookAheadProgressSteer) without second parameter
-      const hasUntargetedGetPoint = /trackCurve\.getPointAt\([^,)]+\)/.test(useFrameBody);
-
-      expect(hasNewQuaternion).toBe(false);
-      expect(hasObjectEntries).toBe(false);
-      expect(hasUntargetedGetPoint).toBe(false);
     });
+
+    expect(allocations).toEqual(before);
+    expect(entryCalls).toBe(0);
+    expect(actuation).toHaveBeenCalledTimes(bodies.length * 60);
+    expect(new Set(actuation.mock.calls.map(([command]) => command)).size).toBe(bodies.length);
+    expect(new Set(actuation.mock.results.map(({ value }) => value)).size).toBe(bodies.length);
+    for (const sample of [points, tangents]) {
+      expect(sample).toHaveBeenCalled();
+      expect(sample.mock.calls.every(([, target]) => target?.isVector3)).toBe(true);
+    }
+    for (const body of bodies) expect(body.applyTorqueImpulse).toHaveBeenCalledTimes(60);
+    unmount();
   });
 });

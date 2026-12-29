@@ -1,11 +1,12 @@
 import React from 'react'
-import { render } from '@testing-library/react'
+import { render, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
 import FormulaCar, { FORMULA_LIVERY_ATLASES } from './FormulaCar'
 import SkyBackdrop from './SkyBackdrop'
 import Track from './Track'
-import { getTrackPreset } from '../utils/trackData'
+import useTrackAssets from './useTrackAssets'
+import { getTrackPreset, TRACK_PRESETS } from '../utils/trackData'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -17,6 +18,20 @@ describe('owned Three.js resource lifecycle', () => {
     expect(view.container.querySelectorAll('[name^="harbour-tunnel-light-"]')).toHaveLength(6)
     view.rerender(<Track track={getTrackPreset('apex_gp')} />)
     expect(view.container.querySelectorAll('[name^="circuit-floodlight-"]').length).toBeGreaterThan(0)
+  })
+
+  it('keeps road textures isotropic and blends surface wear before other transparency', () => {
+    const materialDispose = vi.spyOn(THREE.Material.prototype, 'dispose')
+    const view = render(<Track track={getTrackPreset('temple_speedway')} />)
+    const wear = view.container.querySelector('[name="track-surface-wear"]')
+    expect(Number(wear.getAttribute('renderorder'))).toBeLessThan(0)
+    view.unmount()
+
+    const road = materialDispose.mock.contexts.find(material => (
+      material.map?.name === 'generated-track-asphalt-albedo'
+    ))
+    expect(road.map.repeat.toArray()).toEqual([1, 1])
+    expect(road.roughnessMap.repeat.x).toBe(road.roughnessMap.repeat.y)
   })
 
   it('disposes every externally-created track geometry, material, and texture', () => {
@@ -32,7 +47,64 @@ describe('owned Three.js resource lifecycle', () => {
 
     expect(geometryDispose.mock.calls.length - geometryDisposalsBeforeUnmount).toBe(32)
     expect(materialDispose.mock.calls.length - materialDisposalsBeforeUnmount).toBe(32)
-    expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(33)
+    expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(34)
+  })
+
+  it('keeps only the active circuit resources alive through switches and StrictMode remounts', () => {
+    const loads = vi.spyOn(THREE.TextureLoader.prototype, 'load')
+    const disposals = [THREE.BufferGeometry, THREE.Material, THREE.Texture]
+      .map(type => vi.spyOn(type.prototype, 'dispose'))
+    const owners = new Map()
+
+    function checkLifetime(active) {
+      const counts = new Map()
+      for (const spy of disposals) {
+        for (const resource of spy.mock.contexts) {
+          counts.set(resource, (counts.get(resource) ?? 0) + 1)
+        }
+      }
+      for (const [resource, { assets, label }] of owners) {
+        expect(counts.get(resource) ?? 0, label).toBe(assets === active ? 0 : 1)
+      }
+      // StrictMode can create a temporary set which the consumer never sees.
+      for (const { value: texture } of loads.mock.results) {
+        if (!owners.has(texture)) expect(counts.get(texture), texture.name).toBe(1)
+      }
+    }
+
+    function checkCircuit(view, track) {
+      const assets = view.result.current
+      expect(assets.roadGeometry.isBufferGeometry).toBe(true)
+      expect(assets.roadMaterial.map).toBe(assets.asphaltAlbedoTexture)
+      for (const [key, resource] of Object.entries(assets)) {
+        if (!resource?.dispose) continue
+        const label = `${track.id}.${key}`
+        expect(owners.has(resource), label).toBe(false)
+        owners.set(resource, { assets, label })
+      }
+      view.rerender({ track })
+      expect(view.result.current).toBe(assets)
+      checkLifetime(assets)
+    }
+
+    const [first, ...rest] = TRACK_PRESETS
+    const mount = () => renderHook(useTrackAssets, {
+      initialProps: { track: first },
+      reactStrictMode: true,
+    })
+    const view = mount()
+    checkCircuit(view, first)
+    for (const track of rest) {
+      view.rerender({ track })
+      checkCircuit(view, track)
+    }
+    view.unmount()
+    checkLifetime(null)
+
+    const remounted = mount()
+    checkCircuit(remounted, first)
+    remounted.unmount()
+    checkLifetime(null)
   })
 
   it.each([
@@ -639,6 +711,8 @@ describe('owned Three.js resource lifecycle', () => {
       && candidate.metalness === 0
     ))
     expect(material).toBeInstanceOf(THREE.MeshStandardMaterial)
+    expect(material.alphaMap.name).toBe('track-surface-wear-opacity')
+    expect(material.transparent).toBe(true)
     expect(material.side).toBe(THREE.FrontSide)
   })
 
@@ -1049,7 +1123,7 @@ describe('owned Three.js resource lifecycle', () => {
 
     expect(geometryDispose.mock.calls.length - geometryDisposalsBeforeUnmount).toBe(23)
     expect(materialDispose.mock.calls.length - materialDisposalsBeforeUnmount).toBe(22)
-    expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(22)
+    expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(23)
     const material = materialDispose.mock.contexts.find(candidate => (
       candidate instanceof THREE.MeshStandardMaterial
       && candidate.map === texture
@@ -1099,7 +1173,7 @@ describe('owned Three.js resource lifecycle', () => {
 
     expect(geometryDispose.mock.calls.length - geometryDisposalsBeforeUnmount).toBe(29)
     expect(materialDispose.mock.calls.length - materialDisposalsBeforeUnmount).toBe(28)
-    expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(29)
+    expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(30)
     const gravelMaterial = materialDispose.mock.contexts.find(candidate => (
       candidate instanceof THREE.MeshStandardMaterial
       && candidate.map === gravelTexture
@@ -1334,13 +1408,13 @@ describe('owned Three.js resource lifecycle', () => {
     expect(textureDispose.mock.calls.length - disposalsBeforeUnmount).toBe(1)
   })
 
-  it('disposes all five custom tapered-shell buffers when a car unmounts', () => {
+  it('disposes the body shell and every car geometry when a car unmounts', () => {
     const geometryDispose = vi.spyOn(THREE.BufferGeometry.prototype, 'dispose')
     const view = render(<FormulaCar />)
     const countNamedDisposals = name => geometryDispose.mock.contexts.filter(
       geometry => geometry?.name === name,
     ).length
-    const taperedBeforeUnmount = countNamedDisposals('formula-tapered-shell-geometry')
+    const bodyBeforeUnmount = countNamedDisposals('formula-body-geometry')
     const tyreBeforeUnmount = countNamedDisposals('formula-tyre-surface-geometry')
     const coverBeforeUnmount = countNamedDisposals('formula-wheel-cover-surface-geometry')
     const hardwareBeforeUnmount = countNamedDisposals('formula-wheel-hardware-geometry')
@@ -1353,7 +1427,7 @@ describe('owned Three.js resource lifecycle', () => {
 
     view.unmount()
 
-    expect(countNamedDisposals('formula-tapered-shell-geometry') - taperedBeforeUnmount).toBe(5)
+    expect(countNamedDisposals('formula-body-geometry') - bodyBeforeUnmount).toBe(1)
     expect(countNamedDisposals('formula-tyre-surface-geometry') - tyreBeforeUnmount).toBe(4)
     expect(countNamedDisposals('formula-wheel-cover-surface-geometry') - coverBeforeUnmount).toBe(4)
     expect(countNamedDisposals('formula-wheel-hardware-geometry') - hardwareBeforeUnmount).toBe(4)
@@ -1450,7 +1524,7 @@ describe('owned Three.js resource lifecycle', () => {
     const textureDisposalsBeforeUnmount = textureDispose.mock.calls.length
     view.unmount()
 
-    expect(materialDispose.mock.calls.length - materialDisposalsBeforeUnmount).toBe(4)
+    expect(materialDispose.mock.calls.length - materialDisposalsBeforeUnmount).toBe(8)
     expect(textureDispose.mock.calls.length - textureDisposalsBeforeUnmount).toBe(3)
     expect(textureDispose.mock.contexts).toContain(tyreTexture)
     expect(textureDispose.mock.contexts).toContain(cockpitTexture)
@@ -1546,7 +1620,7 @@ describe('owned Three.js resource lifecycle', () => {
 
     expect(
       geometryDispose.mock.calls.length - geometryDisposalsBeforeUnmount,
-    ).toBe(21)
+    ).toBe(16)
     expect(
       materialDispose.mock.calls.length - materialDisposalsBeforeUnmount,
     ).toBe(6)
@@ -1556,14 +1630,10 @@ describe('owned Three.js resource lifecycle', () => {
     const bodyworkMaterial = materialDispose.mock.contexts.find(candidate => (
       candidate?.name === 'player-formula-bodywork-graphics-material'
     ))
-    expect(bodyworkMaterial).toBeInstanceOf(THREE.MeshStandardMaterial)
+    expect(bodyworkMaterial).toBeInstanceOf(THREE.MeshPhysicalMaterial)
     expect(bodyworkMaterial.map).toBe(bodyworkTexture)
-    expect(bodyworkMaterial.emissiveMap).toBe(bodyworkTexture)
-    expect(bodyworkMaterial.roughness).toBe(0.4)
-    expect(bodyworkMaterial.metalness).toBe(0.42)
-    expect(bodyworkMaterial.emissiveIntensity).toBe(0.035)
+    expect(bodyworkMaterial.clearcoat).toBeGreaterThan(0.5)
     expect(bodyworkMaterial.side).toBe(THREE.FrontSide)
-    expect(bodyworkMaterial.polygonOffset).toBe(true)
   })
 
   it.each([
@@ -1622,7 +1692,7 @@ describe('owned Three.js resource lifecycle', () => {
 
     expect(
       geometryDispose.mock.calls.length - geometryDisposalsBeforeUnmount,
-    ).toBe(21)
+    ).toBe(16)
     expect(
       materialDispose.mock.calls.length - materialDisposalsBeforeUnmount,
     ).toBe(6)
@@ -1632,14 +1702,11 @@ describe('owned Three.js resource lifecycle', () => {
     const bodyworkMaterial = materialDispose.mock.contexts.find(candidate => (
       candidate?.name === `ai-${color}-formula-bodywork-graphics-material`
     ))
+    // Rivals skip the clear layer, which costs more than it shows.
     expect(bodyworkMaterial).toBeInstanceOf(THREE.MeshStandardMaterial)
+    expect(bodyworkMaterial).not.toBeInstanceOf(THREE.MeshPhysicalMaterial)
     expect(bodyworkMaterial.map).toBe(bodyworkTexture)
-    expect(bodyworkMaterial.emissiveMap).toBe(bodyworkTexture)
-    expect(bodyworkMaterial.roughness).toBe(0.4)
-    expect(bodyworkMaterial.metalness).toBe(0.42)
-    expect(bodyworkMaterial.emissiveIntensity).toBe(0.035)
     expect(bodyworkMaterial.side).toBe(THREE.FrontSide)
-    expect(bodyworkMaterial.polygonOffset).toBe(true)
     expect(geometryDispose.mock.contexts.some(candidate => (
       candidate?.name === `ai-${color}-formula-bodywork-graphics-geometry`
     ))).toBe(true)

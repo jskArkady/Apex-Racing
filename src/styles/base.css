@@ -1,0 +1,77 @@
+:root {
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #f4f6ef;
+  background: #060806;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --accent: #c7ff33;
+  --ink: #f4f6ef;
+  --muted: #9da499;
+  --surface: rgba(7, 10, 8, 0.72);
+  --line: rgba(244, 246, 239, 0.2);
+  --danger: #ff5a4f;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: #060806;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2,
+h3,
+p,
+dl,
+dd {
+  margin: 0;
+}
+
+.ui-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+.interactive {
+  pointer-events: auto;
+}
+
+kbd {
+  display: inline-flex;
+  min-width: 1.8em;
+  min-height: 1.8em;
+  align-items: center;
+  justify-content: center;
+  padding: 0.12em 0.42em;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--line);
+  border-bottom-color: rgba(255, 255, 255, 0.4);
+  border-radius: 4px;
+  font: 700 0.72em/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+}

@@ -14,10 +14,9 @@ import {
 } from '../utils/raceLogic'
 import { getStartGridPose } from '../utils/startGrid'
 import FormulaCar, { FORMULA_LIVERY_ATLASES } from './FormulaCar'
-import { isClearlyBelowTrack } from '../utils/drivingGuards'
+import { getRecoveryTarget, isClearlyBelowTrack } from '../utils/drivingGuards'
 import {
   advanceAIMergeDistance,
-  calculateVehicleActuation,
   getAIMergeLateralOffset,
   getAITrafficTargetSpeed,
   getBrakingForce,
@@ -29,6 +28,20 @@ import {
   VEHICLE_COLLIDER_HALF_EXTENTS,
   VEHICLE_DYNAMICS
 } from '../utils/vehicleDynamics'
+import {
+  applyDriveImpulses,
+  calculateDriveImpulses,
+  createVehiclePhysics,
+  readVehicleKinematics,
+} from '../utils/vehiclePhysics'
+import {
+  createVehicleMotion,
+  recordVehicleContact,
+  refreshVehicleContact,
+  resetVehicleMotion,
+  setVehicleCommand,
+  updateVehicleMotion,
+} from '../utils/vehicleMotion'
 import {
   createProgressGuardState,
   didConfirmForwardSeamCrossing,
@@ -50,16 +63,11 @@ const tempP2 = new THREE.Vector3()
 const tempTangent = new THREE.Vector3()
 const tempSampleTangent = new THREE.Vector3()
 const tempTrackRight = new THREE.Vector3()
+const tempRoadOutward = new THREE.Vector3()
 const tempVecToCar = new THREE.Vector3()
 const tempRelVec = new THREE.Vector3()
 const tempForward = new THREE.Vector3()
-const tempRight = new THREE.Vector3()
 const tempDirToTarget = new THREE.Vector3()
-const tempForceVec = new THREE.Vector3()
-const tempTorqueVec = new THREE.Vector3()
-const tempLateralCorrection = new THREE.Vector3()
-const tempVelocity = new THREE.Vector3()
-const tempAngularVelocity = new THREE.Vector3()
 const tempCarQuaternion = new THREE.Quaternion()
 
 const UP_VECTOR = new THREE.Vector3(0, 1, 0)
@@ -143,7 +151,7 @@ function projectPositionToCurve(curve, curveLength, carPos, estimatedProgress) {
   return snapProgressAtClosedCurveSeam((left + right) / 2, curveLength)
 }
 
-export default function Opponents({ track = getTrackPreset() }) {
+export default function Opponents({ track = getTrackPreset(), visualDetail = 'race' }) {
   const gameState = useGameStore(state => state.gameState)
   const raceSessionId = useGameStore(state => state.raceSessionId)
   const raceTrack = track ?? getTrackPreset()
@@ -157,7 +165,7 @@ export default function Opponents({ track = getTrackPreset() }) {
           gameState={gameState}
           raceSessionId={raceSessionId}
           track={raceTrack}
-          visualDetail="race"
+          visualDetail={visualDetail}
         />
       ))}
     </group>
@@ -204,17 +212,15 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
   const plannedTargetSpeedRef = useRef(opponentTopSpeed)
   const controlledTargetSpeedRef = useRef(opponentTopSpeed)
   const plannedDirectionRef = useRef(startPose.tangent.clone())
-  const driveCommandRef = useRef({
-    engineForce: 0,
-    brakeForce: 0,
-    steeringInput: 0,
-    gripScale: 1,
-  })
+  const physics = useMemo(createVehiclePhysics, [])
+  const { command } = physics
 
   // Cached ID and racer positions object to avoid GC allocations
   const myIdRef = useRef(data.racerId)
   const myId = myIdRef.current
   const racerPosObjRef = useRef({ x: 0, z: 0, vx: 0, vz: 0, color: data.color })
+  const motion = useMemo(createVehicleMotion, [])
+  const contactHandlesRef = useRef(new Set())
 
   // Reset when game starts
   useEffect(() => {
@@ -242,10 +248,12 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
       plannedTargetSpeedRef.current = opponentTopSpeed
       controlledTargetSpeedRef.current = opponentTopSpeed
       plannedDirectionRef.current.copy(startPose.tangent)
-      driveCommandRef.current.engineForce = 0
-      driveCommandRef.current.brakeForce = 0
-      driveCommandRef.current.steeringInput = 0
-      driveCommandRef.current.gripScale = 1
+      command.engineForce = 0
+      command.brakingForce = 0
+      command.steeringInput = 0
+      command.gripScale = 1
+      resetVehicleMotion(motion)
+      contactHandlesRef.current.clear()
       progressGuardRef.current = createProgressGuardState()
 
       if (bodyRef.current) {
@@ -268,7 +276,7 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
         )
       }
     }
-  }, [gameState, myId, opponentTopSpeed, raceSessionId, startPose.position, startPose.progress, startPose.rotation, startPose.tangent, trackLength])
+  }, [command, gameState, motion, myId, opponentTopSpeed, raceSessionId, startPose.position, startPose.progress, startPose.rotation, startPose.tangent, trackLength])
 
   useEffect(() => () => {
     racerTelemetry.remove(myId)
@@ -278,63 +286,30 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
     if (gameState !== 'playing' || finishedRef.current || !bodyRef.current) return
 
     const body = bodyRef.current
-    const command = driveCommandRef.current
+    refreshVehicleContact(motion, body, contactHandlesRef.current, world)
     const linVel = body.linvel()
-    const rot = body.rotation()
-    const velocity = tempVelocity.set(linVel.x, linVel.y, linVel.z)
-    tempCarQuaternion.set(rot.x, rot.y, rot.z, rot.w)
-    const forwardVector = tempForward.set(0, 0, -1).applyQuaternion(tempCarQuaternion)
-    forwardVector.y = 0
-    if (forwardVector.lengthSq() < 1e-6) {
-      forwardVector.set(0, 0, -1)
-    } else {
-      forwardVector.normalize()
-    }
-    const rightVector = tempRight.set(-forwardVector.z, 0, forwardVector.x)
-    const forwardSpeed = velocity.dot(forwardVector)
-    const lateralSpeed = velocity.dot(rightVector)
-    const actuation = calculateVehicleActuation({
-      engineForce: command.engineForce,
-      brakingForce: command.brakeForce,
-      steeringInput: command.steeringInput,
-      forwardSpeed,
-      lateralSpeed,
-      mass: body.mass(),
-      delta: world?.timestep || VEHICLE_DYNAMICS.physicsStep,
-      gripScale: command.gripScale,
-    })
-
-    body.applyImpulse(
-      tempForceVec.copy(forwardVector).multiplyScalar(actuation.forwardImpulse),
-      true,
-    )
-    body.applyTorqueImpulse(
-      tempTorqueVec.set(0, actuation.steeringImpulse, 0),
-      true,
-    )
-    body.applyImpulse(
-      tempLateralCorrection.copy(rightVector).multiplyScalar(actuation.lateralImpulse),
-      true,
-    )
-
-    if (actuation.steeringForce !== 0 && typeof body.setAngvel === 'function') {
-      const angularVelocity = typeof body.angvel === 'function'
-        ? body.angvel()
-        : { x: 0, y: 0, z: 0 }
-      const steeringDirection = Math.sign(actuation.steeringForce)
-      const minimumYawRate = steeringDirection * (0.22 + actuation.steeringSpeedFactor * 0.28)
-      if (Math.abs(angularVelocity.y) < Math.abs(minimumYawRate)) {
-        const yawBlend = Math.min(10 * actuation.controlDelta, 1)
-        tempAngularVelocity.set(
-          angularVelocity.x,
-          THREE.MathUtils.lerp(angularVelocity.y, minimumYawRate, yawBlend),
-          angularVelocity.z,
-        )
-        body.setAngvel(tempAngularVelocity, true)
-      }
-    }
+    readVehicleKinematics(physics, body.rotation(), linVel)
+    calculateDriveImpulses(physics, body, world?.timestep)
+    applyDriveImpulses(physics, body)
   })
   
+  const publishMotion = (position, velocity, delta, edgeClearance, outward) => {
+    const rotation = bodyRef.current.rotation()
+    tempCarQuaternion.set(rotation.x, rotation.y, rotation.z, rotation.w)
+    tempForward.set(0, 0, -1).applyQuaternion(tempCarQuaternion)
+    updateVehicleMotion(
+      motion,
+      position,
+      velocity,
+      tempForward,
+      delta,
+      edgeClearance,
+      outward,
+      contactHandlesRef.current.size > 0,
+    )
+    racerTelemetry.motion[myId] = motion
+  }
+
   useFrame((state, delta) => {
     if (gameState !== 'playing' || !bodyRef.current) return
 
@@ -357,6 +332,8 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
       racerPosObj.vx = finishedVelocity.x
       racerPosObj.vz = finishedVelocity.z
       racerTelemetry.positions[myId] = racerPosObj
+      setVehicleCommand(motion, 0, 0, 0)
+      publishMotion(finishedPosition, finishedVelocity, frameDelta)
       return
     }
     currentTimeRef.current += elapsedTimeDelta
@@ -370,20 +347,14 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
     // into a false respawn as soon as the track gains elevation changes.
     trackCurve.getPointAt(progressRef.current, tempCurvePoint)
     if (isClearlyBelowTrack(pos.y, tempCurvePoint.y)) {
-       const checkpointCount = Number.isFinite(totalCheckpoints) && totalCheckpoints > 0
-         ? Math.floor(totalCheckpoints)
-         : 10
-       const nextCheckpointIndex = Number.isFinite(nextCheckpointIndexRef.current)
-         ? Math.min(checkpointCount - 1, Math.max(0, Math.floor(nextCheckpointIndexRef.current)))
-         : 0
-       const hasNotReachedFirstCheckpoint = lapRef.current === 1
-         && nextCheckpointIndex === 1
-         && lastCheckpointTimeRef.current === 0
-       const recoveryCheckpointIndex = (nextCheckpointIndex - 1 + checkpointCount) % checkpointCount
-       const recoveryProgress = hasNotReachedFirstCheckpoint
-         ? startPose.progress
-         : recoveryCheckpointIndex / checkpointCount
-       if (hasNotReachedFirstCheckpoint) {
+       const { useStartGrid, progress: recoveryProgress } = getRecoveryTarget({
+         totalCheckpoints,
+         nextCheckpointIndex: nextCheckpointIndexRef.current,
+         lap: lapRef.current,
+         lastCheckpointTime: lastCheckpointTimeRef.current,
+         startProgress: startPose.progress,
+       })
+       if (useStartGrid) {
          tempCurvePoint.copy(startPose.point)
          tempTangent.copy(startPose.tangent)
        } else {
@@ -435,7 +406,7 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
          progressGuardRef.current,
          { x: tempCurvePoint.x, y: tempCurvePoint.y + 1, z: tempCurvePoint.z },
          recoveryProgress,
-         hasNotReachedFirstCheckpoint ? Math.abs(startPose.lateralOffset) : 0,
+         useStartGrid ? Math.abs(startPose.lateralOffset) : 0,
          FALL_RECOVERY_SPEED,
          Math.max(frameDelta, 1 / 120),
          trackLength
@@ -456,10 +427,10 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
        plannedTargetSpeedRef.current = opponentTopSpeed
        controlledTargetSpeedRef.current = opponentTopSpeed
        plannedDirectionRef.current.copy(tempTangent)
-       driveCommandRef.current.engineForce = 0
-       driveCommandRef.current.brakeForce = 0
-       driveCommandRef.current.steeringInput = 0
-       driveCommandRef.current.gripScale = 1
+       command.engineForce = 0
+       command.brakingForce = 0
+       command.steeringInput = 0
+       command.gripScale = 1
 
 
        racerTelemetry.progress[myId] = calculateLiveRaceScore(
@@ -488,19 +459,9 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
        return
     }
 
-    tempCarQuaternion.set(rot.x, rot.y, rot.z, rot.w)
-    const forwardVector = tempForward.set(0, 0, -1).applyQuaternion(tempCarQuaternion)
-    forwardVector.y = 0
-    if (forwardVector.lengthSq() < 1e-6) {
-      forwardVector.set(0, 0, -1)
-    } else {
-      forwardVector.normalize()
-    }
-    const rightVector = tempRight.set(-forwardVector.z, 0, forwardVector.x)
-
-    tempVelocity.set(linVel.x, linVel.y, linVel.z)
-    const currentSpeed = Math.hypot(tempVelocity.x, tempVelocity.z)
-    const forwardSpeed = tempVelocity.dot(forwardVector)
+    const {
+      forward: forwardVector, right: rightVector, velocity, speed: currentSpeed, forwardSpeed,
+    } = readVehicleKinematics(physics, rot, linVel)
     checkpointAgeRef.current += frameDelta
     
     // 1. Zero-allocation path projection onto trackCurve using local sampling + Ternary Search
@@ -755,10 +716,10 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
       steeringInput,
       brakingInput,
     )
-    driveCommandRef.current.engineForce = engineForce
-    driveCommandRef.current.brakeForce = brakeForce
-    driveCommandRef.current.steeringInput = steeringInput
-    driveCommandRef.current.gripScale = gripScale
+    command.engineForce = engineForce
+    command.brakingForce = brakeForce
+    command.steeringInput = steeringInput
+    command.gripScale = gripScale
 
     // Checkpoint proximity detection
     const aiCPProgress = nextCheckpointIndexRef.current / (totalCheckpoints || 1)
@@ -770,7 +731,7 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
     const cpDist = Math.sqrt(dx * dx + dy * dy + dz * dz)
 
     const isMoving = currentSpeed > 0.2
-    const movingAgainstTrack = tempVelocity.dot(tempTangent) < -0.2
+    const movingAgainstTrack = velocity.dot(tempTangent) < -0.2
     const facingAgainstTrack = forwardVector.dot(tempTangent) < -0.2
     const hasValidCheckpointDirection = !facingAgainstTrack && (!isMoving || !movingAgainstTrack)
 
@@ -836,6 +797,14 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
     racerPosObj.vx = linVel.x
     racerPosObj.vz = linVel.z
     racerTelemetry.positions[myId] = racerPosObj
+    setVehicleCommand(motion, steeringInput, engineForce, brakeForce)
+    publishMotion(
+      pos,
+      linVel,
+      frameDelta,
+      track.roadWidth / 2 - Math.abs(lateralOffset),
+      tempRoadOutward.copy(tempTrackRight).multiplyScalar(lateralOffset),
+    )
 
     // Regularly report AI's race metrics to the store
     if (progressChangedThisFrame || racerReportElapsedRef.current >= 0.1) {
@@ -863,6 +832,24 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
       linearDamping={VEHICLE_DYNAMICS.linearDamping}
       angularDamping={VEHICLE_DYNAMICS.angularDamping}
       enabledRotations={[false, true, false]}
+      onCollisionEnter={({ other, manifold }) => {
+        if (other?.rigidBodyObject?.name === 'track-road') return
+        const handle = other?.collider?.handle
+        if (Number.isFinite(handle)) contactHandlesRef.current.add(handle)
+        const contact = recordVehicleContact(motion, bodyRef.current?.translation(), manifold)
+        // Both cars feel a shared hit. The player reports its own, and between
+        // two opponents the one with the lower id does.
+        const rivalId = other?.rigidBodyObject?.name
+        const rival = racerTelemetry.motion[rivalId]
+        const reportsHit = rivalId !== 'player' && (!rival || myId < rivalId)
+        if (contact && reportsHit) {
+          racerTelemetry.addImpact(contact, motion, rival?.speed > motion.speed ? rival : motion)
+        }
+      }}
+      onCollisionExit={({ other }) => {
+        const handle = other?.collider?.handle
+        if (Number.isFinite(handle)) contactHandlesRef.current.delete(handle)
+      }}
     >
       <CuboidCollider
         args={[
@@ -881,8 +868,9 @@ function AIOpponent({ data, gameState, raceSessionId, track, visualDetail }) {
           color={data.color}
           accent={data.accent}
           detail={visualDetail}
-          liveryAtlas={data.liveryAtlas}
+          liveryAtlas={visualDetail === 'low' ? null : data.liveryAtlas}
           rigidBodyRef={bodyRef}
+          motion={motion}
         />
       </group>
     </RigidBody>

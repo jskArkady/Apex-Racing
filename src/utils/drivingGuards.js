@@ -60,6 +60,31 @@ export function isClearlyBelowTrack(vehicleY, trackSurfaceY) {
     && vehicleY <= trackSurfaceY - FALL_RECOVERY_CLEARANCE
 }
 
+// Before the first pass, each racer owns a distinct starting slot. Once
+// checkpoint zero is the target, the last accepted checkpoint is the final
+// one on the lap, just before the finish line.
+export function getRecoveryTarget({
+  totalCheckpoints,
+  nextCheckpointIndex,
+  lap,
+  lastCheckpointTime,
+  startProgress,
+}) {
+  const count = Number.isFinite(totalCheckpoints) && totalCheckpoints >= 1
+    ? Math.floor(totalCheckpoints)
+    : 10
+  const next = Number.isFinite(nextCheckpointIndex)
+    ? Math.min(count - 1, Math.max(0, Math.floor(nextCheckpointIndex)))
+    : 0
+  const useStartGrid = lap === 1 && next === 1 && lastCheckpointTime === 0
+  const previous = (next - 1 + count) % count
+  return {
+    nextCheckpointIndex: next,
+    useStartGrid,
+    progress: useStartGrid ? startProgress : previous / count,
+  }
+}
+
 export function createWrongWayState() {
   return {
     active: false,

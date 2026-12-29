@@ -7,23 +7,16 @@ import LazyRaceScene from './components/LazyRaceScene'
 import RaceSceneBoundary from './components/RaceSceneBoundary'
 import RaceLighting from './components/RaceLighting'
 import SkyBackdrop from './components/SkyBackdrop'
+import { useSkyPanorama } from './components/skyPanorama'
+import { keyboardMap, useRaceControls } from './components/useRaceControls'
+import { useVisualCapture } from './components/useVisualCapture'
 import MainMenu from './ui/MainMenu'
 import HUD from './ui/HUD'
 import PauseMenu from './ui/PauseMenu'
 import EndScreen from './ui/EndScreen'
 import { audioEngine } from './utils/AudioEngine'
 import { getTrackPreset } from './utils/trackData'
-import { parseVisualCaptureRequest } from './utils/visualCapture'
-
-const keyboardMap = [
-  { name: 'forward', keys: ['ArrowUp', 'KeyW'] },
-  { name: 'backward', keys: ['ArrowDown', 'KeyS'] },
-  { name: 'left', keys: ['ArrowLeft', 'KeyA'] },
-  { name: 'right', keys: ['ArrowRight', 'KeyD'] },
-  { name: 'brake', keys: ['Space'] },
-  { name: 'reset', keys: ['KeyR'] },
-  { name: 'pause', keys: ['Escape'] },
-]
+import { GRAPHICS_QUALITY } from './utils/graphicsQuality'
 
 const DEFAULT_TRACK_ENVIRONMENT = Object.freeze({
   skyColor: '#04070d',
@@ -76,17 +69,14 @@ function NightStars() {
 function App() {
   const [raceReady, setRaceReady] = useState(false)
   const [raceError, setRaceError] = useState(null)
-  const visualCaptureRequest = useMemo(() => parseVisualCaptureRequest(
-    typeof window === 'undefined' ? '' : window.location.search,
-    import.meta.env.DEV,
-  ), [])
   const gameState = useGameStore(state => state.gameState)
   const gameMode = useGameStore(state => state.gameMode)
   const selectedTrackId = useGameStore(state => state.selectedTrackId)
-  const pauseGame = useGameStore(state => state.pauseGame)
   const returnToMenu = useGameStore(state => state.returnToMenu)
   const audioVolume = useGameStore(state => state.settings.audio)
+  const quality = useGameStore(state => GRAPHICS_QUALITY[state.settings.graphics] ?? GRAPHICS_QUALITY.high)
   const selectedTrack = useMemo(() => getTrackPreset(selectedTrackId), [selectedTrackId])
+  const panorama = useSkyPanorama(selectedTrack.venue)
   const environment = useMemo(() => ({
     ...DEFAULT_TRACK_ENVIRONMENT,
     ...selectedTrack.environment,
@@ -94,75 +84,21 @@ function App() {
   useEffect(() => {
     if (gameState === 'menu') setRaceError(null)
   }, [gameState])
-  useEffect(() => {
-    if (!visualCaptureRequest) return undefined
 
-    window.__racingVisualCapture = {
-      ...visualCaptureRequest,
-      status: 'booting',
-    }
-    document.documentElement.dataset.visualCapture = (
-      `${visualCaptureRequest.trackId}:${visualCaptureRequest.view}`
-    )
-
-    const state = useGameStore.getState()
-    if (state.gameState === 'menu') {
-      state.selectTrack(visualCaptureRequest.trackId)
-      useGameStore.getState().startGame(visualCaptureRequest.gameMode ?? 'time_trial')
-      useGameStore.setState({ gameState: 'playing', countdown: 0 })
-    }
-
-    return () => {
-      delete window.__racingVisualCapture
-      delete document.documentElement.dataset.visualCapture
-    }
-  }, [visualCaptureRequest])
-
-  useEffect(() => {
-    if (!visualCaptureRequest) return
-
-    window.__racingVisualCapture = {
-      ...visualCaptureRequest,
-      status: selectedTrackId === visualCaptureRequest.trackId
-        ? gameState
-        : 'switching-track',
-    }
-  }, [gameState, selectedTrackId, visualCaptureRequest])
+  const visualCaptureRequest = useVisualCapture(gameState, selectedTrackId)
 
   useEffect(() => {
     audioEngine.setVolume(audioVolume)
   }, [audioVolume])
 
-  // Window blur listener to pause the game automatically
-  useEffect(() => {
-    const handleBlur = () => {
-      if (gameState === 'playing' || gameState === 'countdown') {
-        pauseGame()
-      }
-    }
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && !e.repeat) {
-        const state = useGameStore.getState().gameState
-        if (state === 'playing' || state === 'countdown') {
-          useGameStore.getState().pauseGame()
-        } else if (state === 'paused') {
-          useGameStore.getState().resumeGame()
-        }
-      }
-    }
-    window.addEventListener('blur', handleBlur)
-    window.addEventListener('keydown', handleKeyDown)
-    return () => {
-      window.removeEventListener('blur', handleBlur)
-      window.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [gameState, pauseGame])
-
+  const { canvasRef, onKeyboardChange, contextLost } = useRaceControls()
+  const interrupted = contextLost || (raceError && gameState !== 'menu')
   return (
-    <KeyboardControls map={keyboardMap}>
+    <KeyboardControls map={keyboardMap} onChange={onKeyboardChange}>
       <Canvas
-        shadows
-        dpr={[1, 1.25]}
+        ref={canvasRef}
+        shadows={quality.shadowSize > 0}
+        dpr={quality.dpr}
         frameloop={gameState === 'menu' || gameState === 'paused' || gameState === 'finished'
           ? 'demand'
           : 'always'}
@@ -175,9 +111,10 @@ function App() {
       >
         <color attach="background" args={[environment.skyColor]} />
         <fog attach="fog" args={[environment.fogColor, environment.fogNear, environment.fogFar]} />
-        <SkyBackdrop track={selectedTrack} />
+        <SkyBackdrop track={selectedTrack} panorama={panorama} />
         {environment.stars && <NightStars />}
         <RaceLighting
+          shadowSize={quality.shadowSize}
           environment={environment}
           track={selectedTrack}
           gameMode={gameMode}
@@ -189,6 +126,8 @@ function App() {
             <Suspense fallback={null}>
               <LazyRaceScene
                 track={selectedTrack}
+                quality={quality}
+                panorama={panorama}
                 captureRequest={visualCaptureRequest}
                 onReady={setRaceReady}
               />
@@ -200,8 +139,8 @@ function App() {
       
       {/* 2D UI Overlay */}
       <div className="ui-layer">
-        {gameState === 'menu' && <MainMenu />}
-        {!raceError && (gameState === 'playing' || gameState === 'countdown') && (raceReady ? <HUD /> : (
+        {!interrupted && gameState === 'menu' && <MainMenu />}
+        {!interrupted && (gameState === 'playing' || gameState === 'countdown') && (raceReady ? <HUD /> : (
           <div className="menu-overlay">
             <section className="menu-content">
               <p role="status" aria-live="polite">Preparing race…</p>
@@ -209,19 +148,21 @@ function App() {
             </section>
           </div>
         ))}
-        {raceError && gameState !== 'menu' && (
+        {interrupted && (
           <div className="menu-overlay">
             <section className="menu-content">
-              <p role="alert">The race could not load. Reload the game to try again.</p>
+              <p role="alert">{contextLost
+                ? 'Graphics interrupted. Waiting for the display to recover…'
+                : 'The race could not load. Reload the game to try again.'}</p>
               <div className="menu-actions">
                 <button className="btn btn-primary interactive" onClick={() => window.location.reload()}>Reload Game</button>
-                <button className="btn interactive" onClick={returnToMenu}>Back to Menu</button>
+                {!contextLost && <button className="btn interactive" onClick={returnToMenu}>Back to Menu</button>}
               </div>
             </section>
           </div>
         )}
-        {!raceError && gameState === 'paused' && <PauseMenu />}
-        {!raceError && gameState === 'finished' && <EndScreen />}
+        {!interrupted && gameState === 'paused' && <PauseMenu />}
+        {!interrupted && gameState === 'finished' && <EndScreen />}
       </div>
     </KeyboardControls>
   )

@@ -168,9 +168,14 @@ export async function completeBrowserLaps(browser, url, runs, raceMode = 'time_t
       await page.getByRole('button', { name: 'Time Trial', exact: true }).click();
       await page.waitForFunction(() => window.__RACING_TELEMETRY__?.ghost?.visible && window.__RACING_TELEMETRY__.ghost.time > 2);
       const ghostBefore = await page.evaluate(() => window.__RACING_TELEMETRY__.ghost);
-      await page.waitForTimeout(600);
-      const ghostAfter = await page.evaluate(() => window.__RACING_TELEMETRY__.ghost);
-      assert.ok(Math.hypot(ghostAfter.x - ghostBefore.x, ghostAfter.z - ghostBefore.z) > 0.2, 'Ghost must move in the replayed lap');
+      // Slow software rendering records a late launch and draws few frames, so
+      // wait for movement instead of sampling a fixed moment.
+      await page.waitForFunction(({ x, z }) => {
+        const { ghost } = window.__RACING_TELEMETRY__;
+        return Math.hypot(ghost.x - x, ghost.z - z) > 0.2;
+      }, ghostBefore, { timeout: 10_000 }).catch((cause) => {
+        throw new Error('Ghost must move in the replayed lap', { cause });
+      });
       await page.keyboard.press('Escape');
       await page.getByRole('heading', { name: 'PAUSED', exact: true }).waitFor();
       await page.waitForTimeout(150);

@@ -1,0 +1,153 @@
+.mobile-driving-controls {
+  display: none;
+}
+
+@media (any-pointer: coarse) {
+  .mobile-driving-controls {
+    position: absolute;
+    inset: 0;
+    z-index: 80;
+    display: block;
+    pointer-events: none;
+  }
+
+  .mobile-control-cluster {
+    position: absolute;
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    pointer-events: none;
+  }
+
+  .mobile-steering-controls {
+    bottom: max(14px, env(safe-area-inset-bottom));
+    left: max(14px, env(safe-area-inset-left));
+  }
+
+  .mobile-pedal-controls {
+    right: max(14px, env(safe-area-inset-right));
+    bottom: max(14px, env(safe-area-inset-bottom));
+  }
+
+  .mobile-utility-controls {
+    top: calc(max(14px, env(safe-area-inset-top)) + 76px);
+    left: 50%;
+    gap: 8px;
+    transform: translateX(-50%);
+  }
+
+  .mobile-control {
+    display: inline-flex;
+    width: 68px;
+    height: 68px;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    color: rgba(244, 246, 239, 0.92);
+    background:
+      radial-gradient(circle at 38% 30%, rgba(255, 255, 255, 0.17), transparent 42%),
+      rgba(4, 8, 7, 0.68);
+    border: 1px solid rgba(244, 246, 239, 0.38);
+    border-radius: 50%;
+    box-shadow:
+      inset 0 0 0 4px rgba(0, 0, 0, 0.18),
+      0 8px 24px rgba(0, 0, 0, 0.32);
+    font-size: 1.75rem;
+    font-weight: 900;
+    line-height: 1;
+    pointer-events: auto;
+    touch-action: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    transition: transform 90ms ease-out, color 90ms linear, border-color 90ms linear;
+  }
+
+  .mobile-control:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 3px;
+  }
+
+  .mobile-control[aria-pressed="true"] {
+    color: #071004;
+    background: var(--accent);
+    border-color: rgba(255, 255, 255, 0.88);
+    box-shadow: 0 0 0 4px rgba(199, 255, 51, 0.2), 0 8px 24px rgba(0, 0, 0, 0.34);
+    transform: scale(0.94);
+  }
+
+  .mobile-control-pedal {
+    width: 70px;
+    height: 92px;
+    border-radius: 18px;
+    font-size: 0.64rem;
+    font-style: italic;
+    letter-spacing: 0.08em;
+  }
+
+  .mobile-control-accelerator {
+    height: 104px;
+    border-color: rgba(199, 255, 51, 0.52);
+  }
+
+  .mobile-control-brake {
+    border-color: rgba(255, 90, 79, 0.56);
+  }
+
+  .mobile-control-utility {
+    width: 48px;
+    height: 48px;
+    background: rgba(4, 8, 7, 0.74);
+    font-size: 1rem;
+  }
+
+  .hud-bottom-left,
+  .hud-bottom {
+    bottom: calc(max(14px, env(safe-area-inset-bottom)) + 112px);
+  }
+}
+
+@media (any-pointer: coarse) and (max-width: 359px) {
+  .mobile-control-cluster {
+    gap: 8px;
+  }
+
+  .mobile-steering-controls {
+    left: max(12px, env(safe-area-inset-left));
+  }
+
+  .mobile-pedal-controls {
+    right: max(12px, env(safe-area-inset-right));
+  }
+
+  .mobile-control {
+    width: 58px;
+    height: 58px;
+    font-size: 1.5rem;
+  }
+
+  .mobile-control-pedal {
+    width: 62px;
+    height: 84px;
+    font-size: 0.58rem;
+  }
+
+  .mobile-control-accelerator {
+    height: 94px;
+  }
+
+  .mobile-control-utility {
+    width: 46px;
+    height: 46px;
+    font-size: 0.95rem;
+  }
+
+  .telemetry {
+    min-width: 136px;
+    padding: 13px 12px 12px 18px;
+  }
+
+  .speed-display strong {
+    font-size: 3rem;
+  }
+}

@@ -245,7 +245,8 @@ export function moveTowards(current, target, maximumDelta) {
 /**
  * Produces scalar impulses for one physics step. Keeping this calculation free
  * of Three/Rapier objects lets player and AI use exactly the same braking,
- * steering and grip envelope.
+ * steering and grip envelope. Fixed-step controllers can reuse a result
+ * object while callers that retain samples get a fresh result by default.
  */
 export function calculateVehicleActuation({
   engineForce = 0,
@@ -256,7 +257,7 @@ export function calculateVehicleActuation({
   mass = VEHICLE_DYNAMICS.mass,
   delta = VEHICLE_DYNAMICS.physicsStep,
   gripScale = 1,
-}) {
+}, result = {}) {
   const controlDelta = getControlDelta(delta)
   const safeMass = Number.isFinite(mass) && mass > 0 ? mass : VEHICLE_DYNAMICS.mass
   const safeForwardSpeed = Number.isFinite(forwardSpeed) ? forwardSpeed : 0
@@ -287,14 +288,13 @@ export function calculateVehicleActuation({
     * safeSteeringInput
   const lateralVelocityDelta = getLateralCorrectionDelta(lateralSpeed, controlDelta, gripScale)
 
-  return {
-    controlDelta,
-    forwardImpulse,
-    lateralImpulse: lateralVelocityDelta * safeMass,
-    steeringImpulse: steeringForce * controlDelta,
-    steeringForce,
-    steeringSpeedFactor,
-  }
+  result.controlDelta = controlDelta
+  result.forwardImpulse = forwardImpulse
+  result.lateralImpulse = lateralVelocityDelta * safeMass
+  result.steeringImpulse = steeringForce * controlDelta
+  result.steeringForce = steeringForce
+  result.steeringSpeedFactor = steeringSpeedFactor
+  return result
 }
 
 export function getForwardEngineForce(speed) {
